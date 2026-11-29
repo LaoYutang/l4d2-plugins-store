@@ -2,6 +2,8 @@
 
 多特感插件
 
+原版生还模式从正式开赛起按 `ss_first_time` 等待首波。在生还准备期出门不会提前启动；对局中加载且错过开赛时，从下一轮正式开赛开始。合作模式仍从离开安全区起算。已有 `left4dead2/cfg/sourcemod/specialspawner.cfg` 可以继续使用。
+
 ## 数量模型
 
 ```text

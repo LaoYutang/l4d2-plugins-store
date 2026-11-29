@@ -1,5 +1,8 @@
 /*
- * Special Spawner v2.2.2
+ * Special Spawner v2.2.3
+ *
+ * v2.2.3
+ * - 原版生还模式在正式开赛后开始首波计时，沿用 ss_first_time。
  *
  * v2.2.2
  * - 多特开关改为标准 ConVar(ss_spawn_enabled), 由 specialspawner.cfg 保存配置。
@@ -145,16 +148,19 @@ bool
   g_bSuppressScaleUpdate,
   g_bInSpawnTime,
   g_bScaleWeights,
-  g_bLeftSafeArea,
+  g_bAutoStartReached,
+  g_bSurvivalRoundEnded,
   g_bFinaleStarted,
   g_bSpawnEnabled = true;
+
+float g_fPendingSurvivalStart = -1.0;
 
 public Plugin myinfo =
 {
   name        = "Special Spawner",
   author      = "Tordecybombo, breezy, laoyutang",
   description = "Provides customisable special infected spawing beyond vanilla coop limits",
-  version     = "2.2.2",
+  version     = "2.2.3",
 };
 
 public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max)
@@ -234,6 +240,7 @@ public void OnPluginStart()
   HookEvent("round_end", Event_RoundEnd, EventHookMode_PostNoCopy);
   HookEvent("finale_vehicle_leaving", Event_RoundEnd, EventHookMode_PostNoCopy);
   HookEvent("round_start", Event_RoundStart, EventHookMode_PostNoCopy);
+  HookEvent("survival_round_start", Event_SurvivalRoundStart, EventHookMode_PostNoCopy);
   HookEvent("player_hurt", Event_PlayerHurt);
   HookEvent("player_team", Event_PlayerTeam);
   HookEvent("player_spawn", Event_PlayerSpawn);
@@ -336,12 +343,42 @@ public Action L4D_OnGetScriptValueInt(const char[] key, int &retVal)
   return Plugin_Continue;
 }
 
+bool IsSurvivalMode()
+{
+  ConVar mode = FindConVar("mp_gamemode");
+  char name[32];
+  if (mode == null)
+    return false;
+  mode.GetString(name, sizeof name);
+  return StrEqual(name, "survival", false);
+}
+
 public void L4D_OnFirstSurvivorLeftSafeArea_Post(int client)
 {
-  if (g_bLeftSafeArea)
+  if (!IsSurvivalMode())
+    StartAutomaticSpawning(g_fFirstSpawnTime);
+}
+
+void Event_SurvivalRoundStart(Event event, const char[] name, bool dontBroadcast)
+{
+  if (!IsSurvivalMode() || g_bSurvivalRoundEnded || g_bAutoStartReached || g_fPendingSurvivalStart >= 0.0)
     return;
 
-  g_bLeftSafeArea = true;
+  if (!g_bConfigsLoaded)
+  {
+    // 开赛早于配置就绪时，记下原事件时间，首波仍按服主的设置从这时起算。
+    g_fPendingSurvivalStart = GetEngineTime();
+    return;
+  }
+  StartAutomaticSpawning(g_fFirstSpawnTime);
+}
+
+void StartAutomaticSpawning(float firstDelay)
+{
+  if (g_bAutoStartReached)
+    return;
+
+  g_bAutoStartReached = true;
 
   if (g_iCurrentClass >= SI_MAX_SIZE)
   {
@@ -352,7 +389,7 @@ public void L4D_OnFirstSurvivorLeftSafeArea_Post(int client)
     PrintToChatAll("\x01[\x05%s\x01]\x04模式\x01", g_sZombieClass[g_iCurrentClass]);
 
   if (g_bSpawnEnabled)
-    StartCustomSpawnTimer(g_fFirstSpawnTime);
+    StartCustomSpawnTimer(firstDelay);
   delete g_hSuicideTimer;
   g_hSuicideTimer = CreateTimer(2.5, tmrForceSuicide, _, TIMER_REPEAT);
 }
@@ -400,7 +437,12 @@ void KillInactiveSI(int client)
 #if DEBUG
   PrintToServer("[SS] Kill inactive SI -> %N", client);
 #endif
+  Handle cleanupTimer = g_hSuicideTimer;
   ForcePlayerSuicide(client);
+
+  // 死亡回调可能同步结束本轮，旧巡检不能在清理之后重新安排补刷。
+  if (IsSurvivalMode() && (!g_bAutoStartReached || cleanupTimer != g_hSuicideTimer))
+    return;
 
   if (!g_hRetryTimer)
     g_hRetryTimer = CreateTimer(1.0, tmrRetrySpawn, _, TIMER_FLAG_NO_MAPCHANGE);
@@ -750,10 +792,18 @@ public void OnConfigsExecuted()
   TweakSettings(false);
   g_bConfigsLoaded = true;
 
+  if (g_fPendingSurvivalStart >= 0.0)
+  {
+    float delay = g_fFirstSpawnTime - (GetEngineTime() - g_fPendingSurvivalStart);
+    g_fPendingSurvivalStart = -1.0;
+    if (IsSurvivalMode() && !g_bSurvivalRoundEnded)
+      StartAutomaticSpawning(delay > 0.0 ? delay : 0.0);
+  }
+
   if (g_bLateLoad)
   {
     g_bLateLoad = false;
-    if (L4D_HasAnySurvivorLeftSafeArea())
+    if (!IsSurvivalMode() && L4D_HasAnySurvivorLeftSafeArea())
       L4D_OnFirstSurvivorLeftSafeArea_Post(0);
   }
 }
@@ -912,9 +962,16 @@ public void OnClientDisconnect(int client)
   CreateTimer(0.1, tmrTankDisconnect, _, TIMER_FLAG_NO_MAPCHANGE);
 }
 
+public void OnMapStart()
+{
+  g_bSurvivalRoundEnded = false;
+}
+
 public void OnMapEnd()
 {
-  g_bLeftSafeArea  = false;
+  g_bAutoStartReached = false;
+  g_bSurvivalRoundEnded = true;
+  g_fPendingSurvivalStart = -1.0;
   g_bFinaleStarted = false;
 
   EndSpawnTimer();
@@ -937,11 +994,18 @@ void Event_RoundStart(Event event, const char[] name, bool dontBroadcast)
 {
   EndSpawnTimer();
   ClearSpawnQueue();
+  if (IsSurvivalMode())
+  {
+    g_bAutoStartReached = false;
+    g_bSurvivalRoundEnded = false;
+    g_fPendingSurvivalStart = -1.0;
+    delete g_hSuicideTimer;
+  }
 }
 
 void Event_PlayerHurt(Event event, const char[] name, bool dontBroadcast)
 {
-  if (!g_bLeftSafeArea)
+  if (!g_bAutoStartReached)
     return;
 
   g_fActionTimes[GetClientOfUserId(event.GetInt("userid"))]   = GetEngineTime();
@@ -1169,7 +1233,7 @@ void CvarChanged_SpawnEnabled(ConVar convar, const char[] oldValue, const char[]
   if (!g_bConfigsLoaded)
     return;
 
-  if (g_bSpawnEnabled && g_bLeftSafeArea)
+  if (g_bSpawnEnabled && g_bAutoStartReached)
     StartSpawnTimer();
   else if (!g_bSpawnEnabled)
     EndSpawnTimer();
@@ -1408,6 +1472,8 @@ Action tmrProcessSpawnQueue(Handle timer)
 
 Action tmrRetrySpawn(Handle timer)
 {
+  if (IsSurvivalMode() && (timer != g_hRetryTimer || !g_bAutoStartReached))
+    return Plugin_Stop;
   g_hRetryTimer = null;
   ExecuteSpawnQueue(GetTotalSI());
   return Plugin_Stop;
