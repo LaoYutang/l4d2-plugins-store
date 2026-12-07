@@ -8,7 +8,7 @@
 #define NAME 			"L4D2 Item acquisition Plugin | L4D2物品获取插件"				//定义插件名字
 #define AUTHOR 			"绪花✧(≖ ◡ ≖✿) | Ross | 鱼鱼 | laoyutang"					//定义作者
 #define DESCRIPTION 	"L4D2 Item acquisition Plugin | L4D2物品获取插件"				//定义插件描述
-#define VERSION 		"1.3.0"															//定义插件版本
+#define VERSION 		"1.3.1"															//定义插件版本
 #define URL 			"https://steamcommunity.com/profiles/76561198100717207/"		//定义作者联系地址
 
 #define IsValidPlayer(%1)	(%1 && IsClientInGame(%1) && GetClientTeam(%1) == 2 && IsPlayerAlive(%1))//&& !IsFakeClient(%1)
@@ -498,7 +498,12 @@ int iInitialGun_MenuHandler(Menu menu, MenuAction action, int client, int param2
 				{
 					char classname[32];
 					GetEntityClassname(weaponid, classname, sizeof(classname));
-					if(StrContains(classname, g_sWeaponName[1][param2], true) != -1)
+					bool duplicate;
+					if (StrEqual(g_sWeaponName[1][param2], "smg"))
+						duplicate = StrEqual(classname, "weapon_smg");
+					else
+						duplicate = StrContains(classname, g_sWeaponName[1][param2], true) != -1;
+					if (duplicate)
 						return 0;
 					else
 					{
