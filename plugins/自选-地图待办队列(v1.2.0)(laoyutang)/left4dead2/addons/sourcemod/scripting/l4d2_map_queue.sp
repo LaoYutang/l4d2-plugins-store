@@ -9,7 +9,7 @@
 
 #define PLUGIN_NAME             "L4D2 Map Queue"
 #define PLUGIN_AUTHOR           "laoyutang"
-#define PLUGIN_VERSION          "1.1.1"
+#define PLUGIN_VERSION          "1.2.0"
 #define PLUGIN_DESCRIPTION      "Persistent campaign queue with votes and automatic finale changes"
 
 #define DATA_FILE               "data/l4d2_map_queue.txt"
@@ -22,6 +22,12 @@
 #define SWITCH_TIMEOUT         10
 #define LOBBY_PAYLOAD_LENGTH    256
 #define MAX_LOBBY_NOTICES        64
+
+#define FINALE_VEHICLE           1
+#define FINALE_WIN               2
+#define FINALE_STATS             4
+#define FINALE_LOBBY             8
+#define FINALE_ALL               15
 
 native void L4D2_ChangeLevel(const char[] map);
 
@@ -105,6 +111,7 @@ bool g_HasActive;
 QueueState g_State = QueueState_Stopped;
 
 ConVar g_cvEnable;
+ConVar g_cvFinaleChangeType;
 ConVar g_cvChangeDelay;
 ConVar g_cvVoteTime;
 ConVar g_cvGameMode;
@@ -124,9 +131,10 @@ bool g_MapChanging;
 bool g_ModeReady;
 bool g_FirstRound = true;
 bool g_RoundEnded;
-bool g_FinaleSeen;
+int g_FinaleSignals;
+int g_FinaleTrigger;
 bool g_StatsSeen;
-bool g_StatsSent;
+bool g_LobbyVotePassed;
 bool g_CatalogReadFailed;
 bool g_WaitingForHumans;
 bool g_WaitingFallback;
@@ -190,7 +198,9 @@ public void OnPluginStart()
 
 	CreateConVar("l4d2_map_queue_version", PLUGIN_VERSION, "L4D2 Map Queue version.", FCVAR_NOTIFY | FCVAR_DONTRECORD);
 	g_cvEnable = CreateConVar("l4d2_map_queue_enable", "1", "Enable the L4D2 map queue.", FCVAR_NOTIFY, true, 0.0, true, 1.0);
-	g_cvChangeDelay = CreateConVar("l4d2_map_queue_change_delay", "3.0", "Seconds to wait after a finale event; stats/lobby fallbacks can switch immediately.", FCVAR_NOTIFY, true, 0.0, true, 60.0);
+	// Native bounds would clamp 0 and -1 to 1 before we can reject them.
+	g_cvFinaleChangeType = CreateConVar("l4d2_map_queue_finale_change_type", "15", "Add 1 vehicle leaving, 2 finale win, 4 stats start, 8 return to lobby after victory. Invalid values use 15.", FCVAR_NOTIFY);
+	g_cvChangeDelay = CreateConVar("l4d2_map_queue_change_delay", "3.0", "Seconds to wait for triggers 1 and 2 only.", FCVAR_NOTIFY, true, 0.0, true, 60.0);
 	g_cvVoteTime = CreateConVar("l4d2_map_queue_vote_time", "20", "Duration of map queue votes in seconds.", FCVAR_NOTIFY, true, 5.0, true, 60.0);
 	// Accept old cfg files without an unknown-command warning. No runtime use.
 	CreateConVar("l4d2_map_queue_reconnect_grace", "30.0", "Deprecated; ignored. Empty servers retain the queue and wait for players.", FCVAR_DONTRECORD);
@@ -212,6 +222,9 @@ public void OnPluginStart()
 	HookEventEx("round_start_pre_entity", Event_QueueRoundStartPre);
 	g_umStats = GetUserMessageId("StatsCrawlMsg");
 	g_umLobby = GetUserMessageId("DisconnectToLobby");
+	UserMsg votePass = GetUserMessageId("VotePass");
+	if (votePass != INVALID_MESSAGE_ID)
+		HookUserMessage(votePass, Message_VotePass);
 	if (g_umStats != INVALID_MESSAGE_ID)
 		HookUserMessage(g_umStats, Message_Stats, false, Message_StatsPost);
 	else
@@ -302,7 +315,7 @@ public void OnMapEnd()
 	// external change before our post/frame is delivered; preserve the trusted
 	// completion context while the old map is still available, without SDKs.
 	if (g_State == QueueState_Paused && g_HasActive && g_StatsSeen && !g_IgnoreFinaleUntilMapStart)
-		TryCompleteCampaign(true, true, true);
+		TryCompleteCampaign(true);
 	// Invalidate deferred completion, switching and player-resume callbacks.
 	g_MapSerial++;
 	g_OperationSerial++;
@@ -1151,8 +1164,16 @@ bool ExecuteRunAfter(char[] result, int resultLength)
 	g_IgnoreFinaleUntilMapStart = false;
 	g_FinaleHandled = false;
 	SyncMapChangerControl();
-	if (g_FinaleSeen || g_StatsSent)
+	if (g_FinaleTrigger == FINALE_LOBBY)
+		g_FinaleTrigger = 0;
+	if (g_FinaleSignals && !g_LobbyVotePassed)
+	{
+		// Explicit late runafter may use this round's evidence under the current setting.
+		int eligible = g_FinaleSignals & GetFinaleChangeType();
+		if (!(eligible & g_FinaleTrigger))
+			g_FinaleTrigger = eligible & -eligible;
 		QueueCompletionFrame();
+	}
 	strcopy(result, resultLength, "队列已等待，将在当前战役通关后执行。");
 	return true;
 }
@@ -1374,17 +1395,18 @@ void SwitchToActiveMap(bool allowEmpty, bool fallback = false)
 
 Action Event_FinaleWin(Event event, const char[] name, bool dontBroadcast)
 {
-	ObserveFinaleEvent(name);
+	ObserveFinaleEvent(name, FINALE_WIN);
 	return Plugin_Continue;
 }
 
 Action Event_FinaleVehicleLeaving(Event event, const char[] name, bool dontBroadcast)
 {
-	ObserveFinaleEvent(name);
+	ObserveFinaleEvent(name, FINALE_VEHICLE);
 	return Plugin_Continue;
 }
 
-bool TryCompleteCampaign(bool fallback = false, bool immediate = false, bool quiet = false)
+// Completion is durable even when the selected switching point has not arrived.
+bool TryCompleteCampaign(bool quiet = false)
 {
 	if (!g_cvEnable.BoolValue || g_FinaleHandled || g_IgnoreFinaleUntilMapStart || !IsAutomationActive())
 		return false;
@@ -1413,8 +1435,8 @@ bool TryCompleteCampaign(bool fallback = false, bool immediate = false, bool qui
 
 	CancelAllTimers();
 	g_FinaleHandled = true;
-	LogMessage("[MapQueue] completion accepted: source=%s map_serial=%d op=%d pending=%d",
-		fallback ? "mapnext-fallback" : "finale-event", g_MapSerial, g_OperationSerial, g_Queue.Length);
+	LogMessage("[MapQueue] completion accepted: signals=%d trigger=%d map_serial=%d op=%d pending=%d",
+		g_FinaleSignals, g_FinaleTrigger, g_MapSerial, g_OperationSerial, g_Queue.Length);
 	SyncMapChangerControl();
 	if (g_State == QueueState_Stopped)
 	{
@@ -1422,23 +1444,39 @@ bool TryCompleteCampaign(bool fallback = false, bool immediate = false, bool qui
 		LogQueueStop(wasPaused ? "paused-completion" : "queue-complete");
 		if (!quiet)
 			PrintToChatAll("\x04[地图待办]\x01 %s", wasPaused ? "当前战役已完成，后续待办保持暂停。" : "队列已全部完成。");
-		return true;
 	}
-	if (immediate || fallback)
-		return AdvanceQueue(true, quiet);
+	else if (!g_FinaleTrigger)
+		LogMessage("[MapQueue] waiting for selected finale signal: mask=%d map_serial=%d op=%d", GetFinaleChangeType(), g_MapSerial, g_OperationSerial);
+	return true;
+}
+
+void ProcessFinale(bool fromFrame = false)
+{
+	if (g_LobbyVotePassed || !g_FinaleSignals || g_IgnoreFinaleUntilMapStart || !g_cvEnable.BoolValue)
+		return;
+	bool completed = g_FinaleHandled;
+	if (!completed && !TryCompleteCampaign())
+		return;
+	if (g_State != QueueState_Delay || !g_FinaleTrigger || g_hAdvanceTimer != null || g_WaitingForHumans)
+		return;
+	// A stats frame can still rescue a lost event timer, never an unselected trigger.
+	if (g_FinaleTrigger == FINALE_STATS || g_FinaleTrigger == FINALE_LOBBY
+		|| (completed && fromFrame && (GetFinaleChangeType() & FINALE_STATS)))
+	{
+		AdvanceQueue(true);
+		return;
+	}
 
 	float delay = g_cvChangeDelay.FloatValue;
 	if (delay < 0.1)
 		delay = 0.1;
 	g_hAdvanceTimer = CreateTimer(delay, Timer_StartNextQueueItem, g_OperationSerial);
-	if (!quiet)
-		PrintToChatAll("\x04[地图待办]\x01 战役已完成，%.1f 秒后进入下一项。", delay);
-	return true;
+	PrintToChatAll("\x04[地图待办]\x01 战役已完成，%.1f 秒后进入下一项。", delay);
 }
 
 bool AdvanceQueue(bool fallback = false, bool quiet = false)
 {
-	if (g_State != QueueState_Delay || !g_cvEnable.BoolValue || g_MapChanging || g_ShuttingDown)
+	if (g_State != QueueState_Delay || !g_FinaleTrigger || g_LobbyVotePassed || !g_cvEnable.BoolValue || g_MapChanging || g_ShuttingDown)
 		return false;
 	int mode = L4D_GetGameModeType();
 	if (!g_ModeReady || mode == GAMEMODE_UNKNOWN)
@@ -1499,7 +1537,7 @@ Action Timer_StartNextQueueItem(Handle timer, any data)
 	if (timer != g_hAdvanceTimer || data != g_OperationSerial)
 		return Plugin_Stop;
 	g_hAdvanceTimer = null;
-	AdvanceQueue(g_WaitingForHumans && g_WaitingFallback);
+	AdvanceQueue(g_FinaleTrigger == FINALE_STATS || g_FinaleTrigger == FINALE_LOBBY || (g_WaitingForHumans && g_WaitingFallback));
 	return Plugin_Stop;
 }
 
