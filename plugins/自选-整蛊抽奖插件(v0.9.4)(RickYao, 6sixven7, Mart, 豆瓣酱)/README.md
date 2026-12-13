@@ -14,14 +14,14 @@
 <a id="setup"></a>
 ## 安装与首次开服
 
-服务器需要可用的 **SourceMod、SDKTools、SDKHooks 和 Left 4 DHooks**，包括匹配服务器版本的运行插件和 gamedata。安装包里的 Left 4 DHooks `include/` 是编译用头文件，部署时仍需要 Left 4 DHooks 运行环境。
+服务器需要可用的 **SourceMod、SDKTools、SDKHooks 和 Left 4 DHooks**，包括匹配服务器版本的运行插件和 gamedata。请另行安装商店中的 Left 4 DHooks 独立包。
 
 | 文件或目录 | 相对于服务器的安装位置 |
 | --- | --- |
 | `l4d2_dual_draw.smx` | `left4dead2/addons/sourcemod/plugins/` |
 | 四份 `draw_*.cfg` | `left4dead2/cfg/sourcemod/` |
 | 可选的 `l4d2_dual_draw.sp` | `left4dead2/addons/sourcemod/scripting/` |
-| 可选的 Left 4 DHooks 编译头文件 | 使用包内 `left4dead2/addons/sourcemod/include/`，编译时同时提供 SourceMod 标准 include |
+| Left 4 DHooks 头文件（仅自行编译时需要） | 取自独立包的 `left4dead2/addons/sourcemod/scripting/include/` |
 
 1. 首次安装可合并包内 `left4dead2/`。已有服先备份并保留自己的 CFG，替换 SMX 即可。插件加载时生成缺失文件，并向已有的三个数值 CFG 追加缺失 Cvar。
 2. 启服或在服务器控制台执行 `sm plugins load l4d2_dual_draw`。已运行旧版并替换 SMX 时可执行 `sm plugins reload l4d2_dual_draw`。重载会重置当前章节的内存余额。
