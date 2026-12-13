@@ -35,7 +35,7 @@ lyt_ems_hud.sp 仅作为显示实现参考，并不是本插件必须安装的�
 5. 服务器控制台 sm_m4diag_status 检查内部读取；遇 tempo_crosscheck_pending 是阶段切换同步等待，当次相关读数显示未知，不借用旧阶段数据。
 
 玩家指令与权限
-- sm_dhud：普通玩家/游客可在客户端控制台执行，也可聊天输入 !dhud；服务器控制台同样可执行。开关全服整个导演 HUD，与参考插件一样属于共享开关。不是个人隐藏按钮；任何玩家切换都会影响全服。
+- 拥有通用权限 `b` 的管理员可在聊天框输入 `!dhud`，或在客户端控制台执行 `sm_dhud`，切换全服导演 HUD 的显示状态。服务器控制台也可执行 `sm_dhud`。
 - sm_m4hud_status：管理员（通用权限 b）或服务器控制台查看 HUD 状态。
 - sm_m4diag_status / sm_m4diag_snapshot / sm_m4diag_probe：保留已有管理员或服务器控制台诊断指令。
 
@@ -46,7 +46,7 @@ HUD 与日志有独立开关和刷新间隔；关 HUD 后日志继续记录，�
 日志仍写入 left4dead2/addons/sourcemod/logs/my_mutation4_diag/m4diag_YYYYMMDD.jsonl，新增 progress.status / contributors / percent 实际进度，其他字段继续保留。旧版本日志仍会留在同日文件中。
 
 验证记录
-已用 SourceMod 1.11.0.6968 编译通过，零错误、零警告；已核对包内源码、SMX、配置、gamedata 和 include 的一致性，以及参考算法、独立开关、无管理员限制的 sm_dhud、UTF-8 名字截断和分页边界。尚无连接中的游戏服务器，不能声称已验证画面排版或同服兼容。
+已用 SourceMod 1.11.0.6968 编译通过，零错误、零警告；已核对包内源码、SMX、配置、gamedata 和 include 的一致性，以及参考算法、独立开关、`sm_dhud` 全服开关、UTF-8 名字截断和分页边界。尚无连接中的游戏服务器，不能声称已验证画面排版或同服兼容。
 
 Mutation4 Director HUD 0.3.1
 
@@ -93,14 +93,14 @@ HUD 按参考代码启用共享的 m_bChallengeModeActive 显示开关；关闭�
 更新插件后换图，或由管理员重载原插件。修改配置可在服务器控制台执行 exec sourcemod/my_mutation4_diag.cfg。
 
 指令
-sm_dhud / 聊天 !dhud：普通玩家/游客即可开关全服整块导演 HUD，服务器控制台也能执行。不是个人隐藏按钮。执行配置时恢复文件中的开关值。
+拥有通用权限 `b` 的管理员可在聊天框输入 `!dhud`，或在客户端控制台执行 `sm_dhud`，切换全服导演 HUD 的显示状态。服务器控制台也可执行 `sm_dhud`。执行配置时恢复文件中的开关值。
 sm_m4hud_status：管理员通用权限 b / 服务器控制台查看显示与栏位状态。
 sm_m4diag_status、sm_m4diag_snapshot、sm_m4diag_probe：保留已有管理员诊断指令。
 HUD 和日志仍有独立开关；关 HUD 不停止日志，关自动日志不停止 HUD。日志路径仍为 left4dead2/addons/sourcemod/logs/my_mutation4_diag/m4diag_YYYYMMDD.jsonl。
 
 来源与验证
 EMS 显示参考 lyt_ems_hud.sp（豆瓣酱な、Miuwiki、Harry、laoyutang、十裡冬）及 sorallll 的 l4d2_ems_hud.inc；路程算法参考 Silvers 的 Coop Markers，接口来自 Left4DHooks。
-SourceMod 1.11.0.6968 编译零错误、零警告。已静态核对导演读取和 gamedata 沿用上一版、右上对齐兼容所有权检查、游客指令、中文字符串长度、多人分页及打包文件一致性。未进行游戏内截图验证。
+SourceMod 1.11.0.6968 编译零错误、零警告。已静态核对导演读取和 gamedata 沿用上一版、右上对齐兼容所有权检查、`sm_dhud` 全服开关、中文字符串长度、多人分页及打包文件一致性。未进行游戏内截图验证。
 
 Mutation4 Director HUD 0.3.2
 
@@ -132,7 +132,7 @@ Mutation4 Director HUD 0.3.2
 配置位置为 left4dead2/cfg/sourcemod/my_mutation4_diag.cfg；修改后在服务器控制台执行 exec sourcemod/my_mutation4_diag.cfg。
 
 指令及共享栏位
-sm_dhud / 聊天 !dhud：游客可用，开关全服整块导演 HUD。不是个人隐藏按钮，日志开关独立。
+拥有通用权限 `b` 的管理员可在聊天框输入 `!dhud`，或在客户端控制台执行 `sm_dhud`，切换全服导演 HUD 的显示状态。服务器控制台也可执行 `sm_dhud`。切换 HUD 不影响诊断日志。
 sm_m4hud_status：通用管理员权限 b / 服务器控制台，检查 HUD 状态。
 sm_m4diag_status / sm_m4diag_snapshot / sm_m4diag_probe：保留原管理员诊断指令。
 全游戏 15 个 EMS 栏位，本插件需要 6 个空闲栏位。已有内容不强占，被覆盖后让出并在 15 游戏秒后重试。lyt 排行榜/击杀列表或地图 HUD 占满时需先释放空位。不同插件的画面仍可能重叠，统计区位置可配置。
