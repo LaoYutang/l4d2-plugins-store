@@ -1,0 +1,2384 @@
+﻿#pragma semicolon 1
+#pragma newdecls required
+#include <sourcemod>
+#include <sdktools>
+#include <sdkhooks>
+#include <left4dhooks>
+
+/* 双奖池抽奖
+ * 玩法参考 L4D2_Lucky_Drawv、Rick Yao 的 L4D2 Tank Draw、
+ * 豆瓣酱な的 l4d2_saferoomdoor、Mart 的 l4d_explosion_announcer 1.0.7。
+ * Explosion Announcer 来源：https://forums.alliedmods.net/showthread.php?t=328006
+ * Tank Draw 来源：https://github.com/rick-yao/L4d2-plugin
+ * 独立整合；不需要参考插件的 lib、colors、multicolors 或翻译文件。
+ * 普通次数按 Steam2 ID 在内存保存；每次地图开始清空，失败重开保留。
+ * 不验证配置名单格式、不去重、不做进服优先身份缓存。
+ */
+#define VERSION "0.9.4"
+#define ENTITY_LIMIT 2049
+#define P_COUNT 18
+#define N_COUNT 40
+
+public Plugin myinfo = {
+    name = "L4D2 Dual Draw", author = "Custom integration; see source references",
+    description = "CFG Steam2 priority automatic draw and public manual draw",
+    version = VERSION, url = ""
+};
+
+char g_PKeys[18][32] = {
+    "none",
+    "drug",
+    "freeze_bomb",
+    "time_bomb",
+    "tank",
+    "witch",
+    "moon",
+    "heavy",
+    "kill",
+    "heal",
+    "hurt",
+    "disarm",
+    "jerk",
+    "temp_health_all",
+    "normal_credits_all",
+    "jerk_all",
+    "kick",
+    "black_white"
+};
+char g_PNames[18][64] = {
+    "空奖",
+    "个人中毒",
+    "冰冻炸弹",
+    "定时炸弹",
+    "生成Tank",
+    "生成Witch",
+    "个人低重力",
+    "个人高重力",
+    "个人处死",
+    "个人加血",
+    "个人扣血",
+    "个人缴械",
+    "打胶",
+    "全员虚血",
+    "全员加次数",
+    "全员打胶",
+    "踢出房间",
+    "随机黑白"
+};
+char g_NKeys[40][40] = {
+    "heal_all",
+    "clear_common",
+    "kill_infected",
+    "rifle",
+    "rifle_ak47",
+    "sniper_military",
+    "hunting_rifle",
+    "autoshotgun",
+    "shotgun_spas",
+    "shotgun_chrome",
+    "pumpshotgun",
+    "rifle_desert",
+    "grenade_launcher",
+    "smg",
+    "smg_silenced",
+    "sniper_scout",
+    "sniper_awp",
+    "first_aid_kit",
+    "pain_pills",
+    "adrenaline",
+    "defibrillator",
+    "pistol_magnum",
+    "baseball_bat",
+    "pipe_bomb",
+    "molotov",
+    "vomitjar",
+    "upgradepack_incendiary",
+    "upgradepack_explosive",
+    "propanetank",
+    "gascan",
+    "oxygentank",
+    "witch",
+    "mob",
+    "freeze",
+    "jerk",
+    "priority_draw",
+    "moon",
+    "heavy",
+    "refill_ammo",
+    "adrenaline_effect"
+};
+char g_NNames[40][80] = {
+    "全员满血",
+    "清空小丧尸",
+    "清空敌怪",
+    "m16",
+    "ak",
+    "30连",
+    "15连",
+    "一代连喷",
+    "二代连喷",
+    "铁喷",
+    "木喷",
+    "三连发",
+    "榴弹发射器",
+    "uzi",
+    "mac10",
+    "Scout",
+    "AWP",
+    "医疗包",
+    "止痛药",
+    "肾上腺素",
+    "电击器",
+    "马格南",
+    "棒球棒",
+    "土制炸弹",
+    "燃烧瓶",
+    "胆汁",
+    "燃烧弹升级包",
+    "高爆弹升级包",
+    "煤气罐",
+    "汽油桶",
+    "氧气罐",
+    "召唤Witch",
+    "连续两次尸潮",
+    "个人冰冻",
+    "打胶",
+    "进行一次优先抽奖",
+    "个人低重力",
+    "个人高重力",
+    "补齐子弹",
+    "兴奋效果"
+};
+
+static const char g_ExplosionDefaults[8][] = {"1", "1", "1", "1", "1", "1", "1", "1"};
+#define INFECTED_TEAM 3
+#define TANK_CLASS 8
+#define BOSS_TANK 0
+#define BOSS_WITCH 1
+#define WEAPON_GUN 1
+#define WEAPON_MELEE 2
+
+static const char g_BossKeys[][] = {"tank", "witch"};
+ConVar g_BossPool[2], g_BossWeapon[2], g_BossTarget[2], g_BossCount[2];
+int g_WitchHookRef[ENTITY_LIMIT], g_BossHitTick[ENTITY_LIMIT], g_BossHitUser[ENTITY_LIMIT], g_BossHitKind[ENTITY_LIMIT];
+float g_LastNormalTest[MAXPLAYERS+1];
+bool g_ClearingInfected;
+int g_TankTerminalUser[MAXPLAYERS+1];
+
+ConVar g_AllTempHealth, g_AllNormalCredits;
+ConVar g_JerkDelay, g_JerkDamage, g_JerkRadius, g_JerkKill, g_JerkBile, g_JerkCooldown;
+float g_LastJerk[MAXPLAYERS+1];
+ConVar g_Enable, g_DoorLimit, g_DoorEnable, g_ExplosionEnable, g_GrantPriority, g_GrantChapter;
+ConVar g_NormalFreeze, g_PriorityFreeze, g_FreezeCountdown, g_FreezeRadius;
+ConVar g_BombCountdown, g_BombRadius, g_BombDamage, g_DrugSeconds;
+ConVar g_MoonGravity, g_MoonSeconds, g_HeavyGravity, g_HealMin, g_HealMax, g_HurtMin, g_HurtMax;
+ConVar g_DoorCooldown, g_NormalCooldown, g_TestCooldown, g_Debug, g_DoorProgress;
+float g_LastDoor[MAXPLAYERS+1], g_LastNormal[MAXPLAYERS+1], g_LastTest[MAXPLAYERS+1];
+ConVar g_ExplosionCooldown, g_ExplosionType[8];
+ConVar g_PWeight[P_COUNT], g_NWeight[N_COUNT];
+ArrayList g_PriorityIDs, g_ConfigVars;
+StringMap g_Credits, g_Claimed, g_Doors;
+StringMap g_DoorHintShown;
+ArrayList g_DoorSignals;
+bool g_DoorDispatchPending;
+int g_DoorHookRef[ENTITY_LIMIT], g_DoorUser[ENTITY_LIMIT], g_DoorUseTick[ENTITY_LIMIT], g_DoorInitialState[ENTITY_LIMIT];
+bool g_ConfigReady, g_ChapterClosing;
+Handle g_FreezeTimer[MAXPLAYERS+1], g_GravityTimer[MAXPLAYERS+1], g_DrugTimer[MAXPLAYERS+1];
+MoveType g_OldMove[MAXPLAYERS+1];
+float g_OldGravity[MAXPLAYERS+1], g_DrugUntil[MAXPLAYERS+1];
+bool g_HasGravity[MAXPLAYERS+1];
+float g_LastExplosion[MAXPLAYERS+1][8];
+int g_EntityType[ENTITY_LIMIT], g_LastAttacker[ENTITY_LIMIT];
+bool g_EntityConsumed[ENTITY_LIMIT];
+char g_Models[8][96] = {
+    "models/props_junk/gascan001a.mdl", "models/props_industrial/barrel_fuel.mdl",
+    "models/props_junk/propanecanister001a.mdl", "models/props_equipment/oxygentank01.mdl",
+    "models/props_unique/wooden_barricade_gascans.mdl", "models/props_equipment/gas_pump_nodebris.mdl",
+    "models/props_junk/explosive_box001.mdl", "models/props_c17/oildrum001_explosive.mdl"
+};
+char g_ExplosionKeys[8][32] = {"gascan", "fuelbarrel", "propane", "oxygen", "barricade", "gaspump", "fireworks", "oildrum"};
+char g_ExplosionNames[8][48] = {"引燃汽油桶", "打爆白色大油桶", "打爆煤气罐", "打爆氧气瓶", "引燃路障油桶", "打爆汽油泵", "点燃烟花盒", "打爆爆炸大油桶"};
+
+ConVar CV(const char[] key, const char[] value, const char[] description, float min = 0.0, float max = 1000000.0)
+{
+    ConVar cvar = CreateConVar(key, value, description, FCVAR_NONE, true, min, true, max);
+    g_ConfigVars.Push(view_as<int>(cvar));
+    return cvar;
+}
+
+// ===== Countdown and prize effects =====
+
+// Countdown and area effects
+enum DrawCountdown
+{
+    Countdown_Jerk,
+    Countdown_Bomb,
+    Countdown_Freeze,
+    Countdown_Count
+};
+
+static const char g_CountdownNames[][] = {"打胶", "定时炸弹", "冰冻炸弹"};
+Handle g_Countdown[MAXPLAYERS+1][Countdown_Count];
+float g_CountdownEnd[MAXPLAYERS+1][Countdown_Count];
+char g_JerkOwner[MAXPLAYERS+1][64];
+StringMap g_JerkRoundCount;
+static const float JERK_HUD_SECONDS = 5.0;
+static const float JERK_HUD_REFRESH_SECONDS = 0.5;
+static const float JERK_BLAST_PUSH_SPEED = 250.0;
+ArrayList g_JerkHudQueue;
+Handle g_JerkHudRefresh, g_JerkHudExpiry;
+char g_JerkHudMessage[256];
+ConVar g_BombEdge, g_BombCarrier, g_KeepCountdown, g_BileEnemies, g_ShoveSurvivors, g_ShoveEnemies;
+ConVar g_JerkBileRadius, g_JerkEnemyPercent, g_JerkTempRatio, g_JerkIncapCount, g_JerkDeathCount;
+ConVar g_TempBlackWhite, g_BlackWhiteCount, g_AdrenalineSeconds;
+
+void RegisterEffectSettings()
+{
+    g_JerkRoundCount = new StringMap();
+    g_JerkHudQueue = new ArrayList(ByteCountToCells(sizeof(g_JerkHudMessage)));
+    g_BombEdge = CV("draw_priority_time_bomb_edge_damage_percent", "0", "定时炸弹边缘伤害，占最大实血的百分比，可超过100");
+    g_BombCarrier = CV("draw_priority_time_bomb_carrier_mode", "1", "携带者：0强制处死，1强制倒地，2按中心伤害自然结算", 0.0, 2.0);
+    g_KeepCountdown = CV("draw_countdown_keep_on_idle", "0", "闲置与接管交接：0取消，1跟随角色继续", 0.0, 1.0);
+    g_JerkBileRadius = CV("draw_jerk_bile_stagger_radius", "100", "打胶胆汁与击退半径，游戏距离单位", 0.0, 10000.0);
+    g_BileEnemies = CV("draw_jerk_bile_infected_enable", "1", "打胶胆汁作用于感染者", 0.0, 1.0);
+    g_ShoveSurvivors = CV("draw_jerk_stagger_survivors_enable", "1", "对周围生还者施加煤气罐爆炸式踉跄击退", 0.0, 1.0);
+    g_ShoveEnemies = CV("draw_jerk_stagger_infected_enable", "1", "对周围感染者施加煤气罐爆炸式踉跄击退", 0.0, 1.0);
+    g_JerkEnemyPercent = CV("draw_jerk_infected_damage_percent", "50", "打胶对特感、Tank、Witch的百分比伤害，普感固定秒杀");
+    g_JerkTempRatio = CV("draw_jerk_temp_damage_ratio", "2", "剩余扣血折算成虚血扣除量的倍率", 0.0, 100.0);
+    g_JerkIncapCount = CV("draw_jerk_round_incap_count", "5", "单局完成打胶达到此次数时强制倒地一次，0关闭");
+    g_JerkDeathCount = CV("draw_jerk_round_death_count", "8", "单局完成打胶达到此次数时处死，0关闭");
+    g_TempBlackWhite = CV("draw_priority_all_temp_health_black_white_enable", "0", "全员指定虚血附加强制黑白", 0.0, 1.0);
+    g_BlackWhiteCount = CV("draw_priority_black_white_count", "3", "随机黑白人数，-1随机人数，-2全体", -2.0, float(MAXPLAYERS));
+    g_AdrenalineSeconds = CV("draw_normal_adrenaline_effect_seconds", "15", "直接肾上腺素持续秒数，不增加虚血", 0.1, 300.0);
+}
+
+void ArmCountdown(int client, DrawCountdown kind)
+{
+    float remaining = g_CountdownEnd[client][kind] - GetGameTime();
+    float delay = remaining > 1.0 ? 1.0 : (remaining < 0.01 ? 0.01 : remaining);
+    g_Countdown[client][kind] = CreateTimer(delay, CountdownTick, GetClientUserId(client) * 4 + view_as<int>(kind), TIMER_FLAG_NO_MAPCHANGE);
+}
+
+void StartCountdown(int client, DrawCountdown kind, float seconds)
+{
+    delete g_Countdown[client][kind];
+    g_CountdownEnd[client][kind] = GetGameTime() + seconds;
+    ArmCountdown(client, kind);
+    PrintToChatAll("[%s] %N：%.1f 秒后结算。", g_CountdownNames[kind], client, seconds);
+}
+
+void ClearCountdowns(int client)
+{
+    for (DrawCountdown kind = Countdown_Jerk; kind < Countdown_Count; kind++)
+        delete g_Countdown[client][kind];
+}
+
+public void EventCountdownReplace(Event event, const char[] name, bool dontBroadcast)
+{
+    int player = GetClientOfUserId(event.GetInt("player"));
+    int bot = GetClientOfUserId(event.GetInt("bot"));
+    int from = StrEqual(name, "player_bot_replace") ? player : bot;
+    int to = from == player ? bot : player;
+    if (from <= 0) return;
+    for (DrawCountdown kind = Countdown_Jerk; kind < Countdown_Count; kind++)
+    {
+        if (g_Countdown[from][kind] == null) continue;
+        delete g_Countdown[from][kind];
+        if (!g_KeepCountdown.BoolValue || to <= 0)
+        {
+            PrintToChatAll("[%s] %N 的倒计时因角色交接取消。", g_CountdownNames[kind], from);
+            continue;
+        }
+        delete g_Countdown[to][kind];
+        g_CountdownEnd[to][kind] = g_CountdownEnd[from][kind];
+        if (kind == Countdown_Jerk)
+            strcopy(g_JerkOwner[to], sizeof(g_JerkOwner[]), g_JerkOwner[from]);
+        ArmCountdown(to, kind);
+    }
+}
+
+public Action CountdownTick(Handle timer, int payload)
+{
+    int client = GetClientOfUserId(payload / 4);
+    DrawCountdown kind = view_as<DrawCountdown>(payload % 4);
+    if (client <= 0 || g_Countdown[client][kind] != timer) return Plugin_Stop;
+    g_Countdown[client][kind] = null;
+    if (!AliveSurvivor(client) || !g_Enable.BoolValue || g_ChapterClosing) return Plugin_Stop;
+    float remaining = g_CountdownEnd[client][kind] - GetGameTime();
+    if (remaining > 0.01)
+    {
+        PrintToChatAll("[%s] %N：%.1f 秒后结算。", g_CountdownNames[kind], client, remaining);
+        ArmCountdown(client, kind);
+        return Plugin_Stop;
+    }
+    switch (kind)
+    {
+        case Countdown_Jerk: CompleteJerk(client);
+        case Countdown_Bomb: ExplodeDamageBomb(client);
+        case Countdown_Freeze: ExplodeFreezeBomb(client);
+    }
+    return Plugin_Stop;
+}
+
+void ToggleBomb(int client, bool freeze)
+{
+    DrawCountdown kind = freeze ? Countdown_Freeze : Countdown_Bomb;
+    if (g_Countdown[client][kind] != null)
+    {
+        delete g_Countdown[client][kind];
+        PrintToChatAll("[%s] %N 的倒计时已取消。", g_CountdownNames[kind], client);
+        return;
+    }
+    StartCountdown(client, kind, freeze ? g_FreezeCountdown.FloatValue : g_BombCountdown.FloatValue);
+    Cheat(client, "give", "adrenaline");
+}
+
+bool StartJerk(int client, bool all = false)
+{
+    if (all ? !AliveSurvivor(client) : !Standing(client)) return false;
+    int owner = client;
+    if (IsFakeClient(client) && HasEntProp(client, Prop_Send, "m_humanSpectatorUserID"))
+        owner = GetClientOfUserId(GetEntProp(client, Prop_Send, "m_humanSpectatorUserID"));
+    if (!Auth(owner, g_JerkOwner[client], sizeof(g_JerkOwner[])))
+        Format(g_JerkOwner[client], sizeof(g_JerkOwner[]), "bot:%d", GetClientUserId(client));
+    StartCountdown(client, Countdown_Jerk, g_JerkDelay.FloatValue);
+    return true;
+}
+
+float HealthBasis(int entity)
+{
+    int maximum;
+    if (HasEntProp(entity, Prop_Data, "m_iMaxHealth")) maximum = GetEntProp(entity, Prop_Data, "m_iMaxHealth");
+    if (maximum <= 0 && HasEntProp(entity, Prop_Data, "m_iHealth")) maximum = GetEntProp(entity, Prop_Data, "m_iHealth");
+    return maximum > 0 ? float(maximum) : 1.0;
+}
+
+float RadialPercent(float distance, float radius, float center, float edge)
+{
+    return center + (edge - center) * distance / radius;
+}
+
+void ApplyPercentDamage(int entity, float percent)
+{
+    if (percent <= 0.0) return;
+    SDKHooks_TakeDamage(entity, 0, 0, HealthBasis(entity) * percent / 100.0, DMG_GENERIC);
+}
+
+bool ForceDrawIncap(int client, float remainingTemp)
+{
+    if (!Standing(client)) return AliveSurvivor(client) && GetEntProp(client, Prop_Send, "m_isIncapacitated") != 0;
+    ConVar maxIncaps = FindConVar("survivor_max_incapacitated_count");
+    if (maxIncaps != null && maxIncaps.IntValue <= 0) return false;
+    int revives = GetEntProp(client, Prop_Send, "m_currentReviveCount");
+    bool thirdStrike = GetEntProp(client, Prop_Send, "m_bIsOnThirdStrike") != 0;
+    bool goingToDie = GetEntProp(client, Prop_Send, "m_isGoingToDie") != 0;
+    if (maxIncaps != null && revives >= maxIncaps.IntValue)
+        SetEntProp(client, Prop_Send, "m_currentReviveCount", maxIncaps.IntValue - 1);
+    SetEntProp(client, Prop_Send, "m_bIsOnThirdStrike", 0);
+    SetEntProp(client, Prop_Send, "m_isGoingToDie", 0);
+    SDKHooks_TakeDamage(client, 0, 0, float(GetClientHealth(client)) + L4D_GetTempHealth(client) + 1.0, DMG_GENERIC);
+    if (!AliveSurvivor(client)) return false;
+    if (!GetEntProp(client, Prop_Send, "m_isIncapacitated"))
+    {
+        SetEntProp(client, Prop_Send, "m_currentReviveCount", revives);
+        SetEntProp(client, Prop_Send, "m_bIsOnThirdStrike", thirdStrike);
+        SetEntProp(client, Prop_Send, "m_isGoingToDie", goingToDie);
+        return false;
+    }
+    if (remainingTemp >= 0.0)
+        L4D2Direct_SetPreIncapHealthBuffer(client, RoundToFloor(remainingTemp));
+    return true;
+}
+
+void ExplodeFreezeBomb(int client)
+{
+    float origin[3], position[3];
+    GetClientAbsOrigin(client, origin);
+    PrintToChatAll("[冰冻炸弹] %N 已引爆！", client);
+    for (int target = 1; target <= MaxClients; target++)
+    {
+        if (!AliveSurvivor(target)) continue;
+        GetClientAbsOrigin(target, position);
+        if (GetVectorDistance(origin, position) <= g_FreezeRadius.FloatValue) Freeze(target, g_PriorityFreeze.FloatValue);
+    }
+}
+
+void ExplodeDamageBomb(int client)
+{
+    float origin[3], position[3];
+    GetClientAbsOrigin(client, origin);
+    float radius = g_BombRadius.FloatValue, center = g_BombDamage.FloatValue, edge = g_BombEdge.FloatValue;
+    PrintToChatAll("[定时炸弹] %N 已引爆！", client);
+    switch (g_BombCarrier.IntValue)
+    {
+        case 0: ForcePlayerSuicide(client);
+        case 1: ForceDrawIncap(client, -1.0);
+        case 2: ApplyPercentDamage(client, center);
+    }
+    for (int target = 1; target <= MaxClients; target++)
+    {
+        if (target == client || !IsClientInGame(target) || !IsPlayerAlive(target)) continue;
+        int team = GetClientTeam(target);
+        if (team != 2 && team != INFECTED_TEAM) continue;
+        GetClientAbsOrigin(target, position);
+        float distance = GetVectorDistance(origin, position);
+        if (distance <= radius) ApplyPercentDamage(target, RadialPercent(distance, radius, center, edge));
+    }
+    AffectInfectedEntities("infected", origin, true, client);
+    AffectInfectedEntities("witch", origin, true, client);
+}
+
+void ShowNextJerkHud()
+{
+    g_JerkHudQueue.GetString(0, g_JerkHudMessage, sizeof(g_JerkHudMessage));
+    g_JerkHudQueue.Erase(0);
+    PrintCenterTextAll("%s", g_JerkHudMessage);
+    g_JerkHudExpiry = CreateTimer(JERK_HUD_SECONDS, ExpireJerkHud, _, TIMER_FLAG_NO_MAPCHANGE);
+}
+
+void QueueJerkHud(const char[] message)
+{
+    g_JerkHudQueue.PushString(message);
+    if (g_JerkHudRefresh != null) return;
+
+    ShowNextJerkHud();
+    g_JerkHudRefresh = CreateTimer(JERK_HUD_REFRESH_SECONDS, RefreshJerkHud, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+}
+
+public Action RefreshJerkHud(Handle timer)
+{
+    // Center text has a client-side timeout. Keep it visible until the expiry timer fires.
+    PrintCenterTextAll("%s", g_JerkHudMessage);
+    return Plugin_Continue;
+}
+
+public Action ExpireJerkHud(Handle timer)
+{
+    g_JerkHudExpiry = null;
+    if (g_JerkHudQueue.Length > 0) ShowNextJerkHud();
+    else ClearJerkHud();
+    return Plugin_Stop;
+}
+
+void ClearJerkHud()
+{
+    delete g_JerkHudExpiry;
+    if (g_JerkHudRefresh != null)
+    {
+        delete g_JerkHudRefresh;
+        PrintCenterTextAll(" ");
+    }
+    if (g_JerkHudQueue != null) g_JerkHudQueue.Clear();
+}
+
+void JerkPenalty(int client)
+{
+    int count;
+    g_JerkRoundCount.GetValue(g_JerkOwner[client], count);
+    g_JerkRoundCount.SetValue(g_JerkOwner[client], ++count);
+    int deathCount = g_JerkDeathCount.IntValue, incapCount = g_JerkIncapCount.IntValue;
+    bool die = deathCount > 0 && count >= deathCount;
+    bool incap = incapCount > 0 && count == incapCount;
+    int real = GetClientHealth(client), cost = g_JerkDamage.IntValue;
+    float temporary = L4D_GetTempHealth(client);
+    if (!die && cost > 0)
+    {
+        // The engine keeps one real HP when a standing survivor only has temporary health.
+        int availableReal = Standing(client) && real == 1 && temporary > 0.0 ? 0 : real;
+        int realPaid = cost < availableReal ? cost : availableReal;
+        int remainingReal = availableReal - realPaid;
+        float remainingTemp = temporary - float(cost - realPaid) * g_JerkTempRatio.FloatValue;
+        if (remainingReal == 0 && remainingTemp <= 0.0) die = true;
+        else if (realPaid > 0 && remainingReal == 0) incap = true;
+        if (!die && !incap)
+        {
+            SetEntityHealth(client, remainingReal > 0 ? remainingReal : 1);
+            L4D_SetTempHealth(client, remainingTemp > 0.0 ? remainingTemp : 0.0);
+        }
+        temporary = remainingTemp > 0.0 ? remainingTemp : 0.0;
+    }
+    bool wasStanding = Standing(client);
+    if (die) ForcePlayerSuicide(client);
+    else if (incap) ForceDrawIncap(client, temporary);
+    char message[256];
+    if (!IsPlayerAlive(client)) Format(message, sizeof(message), "%N，把自己冲噶了、真是zako！", client);
+    else if (wasStanding && GetEntProp(client, Prop_Send, "m_isIncapacitated"))
+        Format(message, sizeof(message), "%N，把自己冲倒了、杂鱼", client);
+    if (message[0])
+    {
+        PrintToChatAll("%s", message);
+        QueueJerkHud(message);
+    }
+}
+
+void CompleteJerk(int client)
+{
+    float origin[3], position[3];
+    float effectRadius = g_JerkBileRadius.FloatValue;
+    GetClientAbsOrigin(client, origin);
+    PrintToChatAll("%N成功打胶", client);
+    JerkPenalty(client);
+    for (int target = 1; target <= MaxClients; target++)
+    {
+        if (!IsClientInGame(target) || !IsPlayerAlive(target)) continue;
+        int team = GetClientTeam(target);
+        if (team != 2 && team != INFECTED_TEAM) continue;
+        GetClientAbsOrigin(target, position);
+        float distance = GetVectorDistance(origin, position);
+        if (distance <= effectRadius)
+        {
+            if (team == 2)
+            {
+                if (g_JerkBile.BoolValue) L4D_CTerrorPlayer_OnVomitedUpon(target, client);
+                if (target != client && g_ShoveSurvivors.BoolValue)
+                    ApplyJerkBlastToPlayer(target, client, origin, position, distance, effectRadius);
+            }
+            else
+            {
+                if (g_BileEnemies.BoolValue) L4D2_CTerrorPlayer_OnHitByVomitJar(target, client);
+                if (g_ShoveEnemies.BoolValue)
+                    ApplyJerkBlastToPlayer(target, client, origin, position, distance, effectRadius);
+            }
+        }
+        if (team == INFECTED_TEAM && g_JerkKill.BoolValue && distance <= g_JerkRadius.FloatValue)
+            ApplyPercentDamage(target, g_JerkEnemyPercent.FloatValue);
+    }
+    AffectInfectedEntities("infected", origin, false, client);
+    AffectInfectedEntities("witch", origin, false, client);
+}
+
+void ApplyJerkBlastToPlayer(int target, int source, const float origin[3], const float position[3], float distance, float radius)
+{
+    if (GetEntityMoveType(target) != MOVETYPE_WALK) return;
+    L4D_StaggerPlayer(target, source, origin);
+    if (radius <= 0.0) return;
+
+    float push[3], velocity[3];
+    MakeVectorFromPoints(origin, position, push);
+    push[2] = 0.0;
+    if (NormalizeVector(push, push) == 0.0) return;
+
+    float speed = JERK_BLAST_PUSH_SPEED * (1.0 - distance / radius);
+    ScaleVector(push, speed);
+    if (!(GetEntityFlags(target) & FL_ONGROUND)) push[2] = speed * 0.18;
+    GetEntPropVector(target, Prop_Data, "m_vecAbsVelocity", velocity);
+    AddVectors(velocity, push, velocity);
+    TeleportEntity(target, NULL_VECTOR, NULL_VECTOR, velocity);
+}
+
+void AffectInfectedEntities(const char[] classname, const float origin[3], bool bomb, int source)
+{
+    int entity = -1;
+    bool common = StrEqual(classname, "infected");
+    float position[3];
+    while ((entity = FindEntityByClassname(entity, classname)) != -1)
+    {
+        if (GetEntProp(entity, Prop_Data, "m_iHealth") <= 0) continue;
+        GetEntPropVector(entity, Prop_Data, "m_vecAbsOrigin", position);
+        float distance = GetVectorDistance(origin, position);
+        if (bomb)
+        {
+            float radius = g_BombRadius.FloatValue;
+            if (distance <= radius)
+                ApplyPercentDamage(entity, RadialPercent(distance, radius, g_BombDamage.FloatValue, g_BombEdge.FloatValue));
+            continue;
+        }
+        if (distance <= g_JerkBileRadius.FloatValue)
+        {
+            // The common-infected bile native is not a Witch API.
+            if (g_BileEnemies.BoolValue && common) L4D2_Infected_OnHitByVomitJar(entity, source);
+            if (g_BileEnemies.BoolValue && !common) MarkWitchBile(entity);
+            if (g_ShoveEnemies.BoolValue)
+            {
+                // L4D2 uses DMG_AIRBOAT as DMG_STUMBLE for commons. The Witch reacts to blast damage.
+                int type = common ? DMG_AIRBOAT : DMG_BLAST;
+                SDKHooks_TakeDamage(entity, source, source, 0.0, type, -1, NULL_VECTOR, origin);
+            }
+        }
+        if (!g_JerkKill.BoolValue || distance > g_JerkRadius.FloatValue) continue;
+        if (common)
+        {
+            int reference = EntIndexToEntRef(entity);
+            SDKHooks_TakeDamage(entity, 0, 0, float(GetEntProp(entity, Prop_Data, "m_iHealth")) + 1.0, DMG_GENERIC);
+            int remaining = EntRefToEntIndex(reference);
+            if (remaining != INVALID_ENT_REFERENCE && GetEntProp(remaining, Prop_Data, "m_iHealth") > 0)
+                RemoveEntity(remaining);
+        }
+        else ApplyPercentDamage(entity, g_JerkEnemyPercent.FloatValue);
+    }
+}
+
+void MarkWitchBile(int entity)
+{
+    // Witch is not a CTerrorPlayer or an Infected. Use a visible, timed mark without calling an incompatible native.
+    int red, green, blue, alpha;
+    GetEntityRenderColor(entity, red, green, blue, alpha);
+    if (red == 110 && green == 255 && blue == 75) return;
+    DataPack pack;
+    CreateDataTimer(10.0, RestoreWitchBileColor, pack, TIMER_FLAG_NO_MAPCHANGE);
+    pack.WriteCell(EntIndexToEntRef(entity));
+    pack.WriteCell(red); pack.WriteCell(green); pack.WriteCell(blue); pack.WriteCell(alpha);
+    SetEntityRenderColor(entity, 110, 255, 75, alpha);
+}
+
+public Action RestoreWitchBileColor(Handle timer, DataPack pack)
+{
+    pack.Reset();
+    int entity = EntRefToEntIndex(pack.ReadCell());
+    if (entity == INVALID_ENT_REFERENCE) return Plugin_Stop;
+    int red, green, blue, alpha;
+    GetEntityRenderColor(entity, red, green, blue, alpha);
+    if (red == 110 && green == 255 && blue == 75)
+    {
+        int originalRed = pack.ReadCell(), originalGreen = pack.ReadCell();
+        int originalBlue = pack.ReadCell(), originalAlpha = pack.ReadCell();
+        SetEntityRenderColor(entity, originalRed, originalGreen, originalBlue, originalAlpha);
+    }
+    return Plugin_Stop;
+}
+
+void SetDrawBlackWhite(int client)
+{
+    ConVar maximum = FindConVar("survivor_max_incapacitated_count");
+    SetEntProp(client, Prop_Send, "m_currentReviveCount", maximum != null ? maximum.IntValue : 2);
+    SetEntProp(client, Prop_Send, "m_bIsOnThirdStrike", 1);
+    SetEntProp(client, Prop_Send, "m_isGoingToDie", 1);
+}
+
+bool RefillDrawAmmo(int client)
+{
+    bool refilled;
+    for (int slot = 0; slot < 2; slot++)
+    {
+        int weapon = GetPlayerWeaponSlot(client, slot);
+        if (weapon <= MaxClients || BossWeaponKind(L4D2_GetWeaponId(weapon)) != WEAPON_GUN) continue;
+        if (HasEntProp(weapon, Prop_Send, "m_iClip1"))
+        {
+            char classname[64]; GetEntityClassname(weapon, classname, sizeof(classname));
+            int clip = L4D2_GetIntWeaponAttribute(classname, L4D2IWA_ClipSize);
+            if (clip > 0) { SetEntProp(weapon, Prop_Send, "m_iClip1", clip); refilled = true; }
+        }
+    }
+    if (GetPlayerWeaponSlot(client, 0) > MaxClients && Cheat(client, "give", "ammo")) refilled = true;
+    return refilled;
+}
+
+// ===== Round priority and spawn scheduling =====
+
+// Per-round priority and random survivor selection
+ConVar g_RandomPriorityCount, g_SpawnInterval;
+StringMap g_RoundPriority;
+bool g_RoundPriorityPicked;
+ArrayList g_SpawnJobs;
+Handle g_SpawnTimer;
+Handle g_RoundPriorityTimer;
+
+void RegisterRoundSettings()
+{
+    g_RoundPriority = new StringMap();
+    g_SpawnJobs = new ArrayList(4);
+    g_RandomPriorityCount = CV("draw_priority_random_member_count", "3", "每局随机优先人数，-1随机人数，-2全体，0关闭", -2.0, float(MAXPLAYERS));
+    g_SpawnInterval = CV("draw_special_spawn_interval_seconds", "0.25", "抽奖生成Tank/Witch的最短间隔秒数", 0.1, 30.0);
+}
+
+int CollectPlayers(int players[MAXPLAYERS], bool survivorsOnly)
+{
+    int count;
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        if (!Human(client) || IsClientInKickQueue(client)) continue;
+        if (survivorsOnly && !AliveSurvivor(client)) continue;
+        char id[64];
+        if (Auth(client, id, sizeof(id))) players[count++] = client;
+    }
+    return count;
+}
+
+int SelectionCount(int requested, int available)
+{
+    if (available == 0 || requested == 0) return 0;
+    if (requested == -2) return available;
+    if (requested == -1) return GetRandomInt(1, available);
+    return requested < available ? requested : available;
+}
+
+int PickPlayer(int players[MAXPLAYERS], int index, int length)
+{
+    int other = GetRandomInt(index, length - 1);
+    int selected = players[other];
+    players[other] = players[index];
+    players[index] = selected;
+    return selected;
+}
+
+int RollRoundPriority()
+{
+    int players[MAXPLAYERS];
+    int available = CollectPlayers(players, false);
+    if (available == 0) return 0;
+    g_RoundPriorityPicked = true;
+    g_RoundPriority.Clear();
+    int count = SelectionCount(g_RandomPriorityCount.IntValue, available);
+    for (int i = 0; i < count; i++)
+    {
+        char id[64];
+        if (Auth(PickPlayer(players, i, available), id, sizeof(id))) g_RoundPriority.SetValue(id, 1);
+    }
+    if (count > 0) PrintToChatAll("[抽奖] 本局已随机选定 %d 名临时优先玩家。", count);
+    return count;
+}
+
+public void EventRoundPriorityStart(Event event, const char[] name, bool dontBroadcast)
+{
+    if (!g_RoundPriorityPicked && g_ConfigReady && g_Enable.BoolValue && !g_ChapterClosing) RollRoundPriority();
+}
+
+void ScheduleRoundPriority()
+{
+    if (!g_ConfigReady || g_RoundPriorityPicked || g_RoundPriorityTimer != null) return;
+    g_RoundPriorityTimer = CreateTimer(10.0, PickRoundPriority, _, TIMER_FLAG_NO_MAPCHANGE);
+}
+
+public Action PickRoundPriority(Handle timer)
+{
+    g_RoundPriorityTimer = null;
+    if (!g_RoundPriorityPicked && g_ConfigReady && g_Enable.BoolValue && !g_ChapterClosing) RollRoundPriority();
+    return Plugin_Stop;
+}
+
+void ResetRoundPriority()
+{
+    delete g_RoundPriorityTimer;
+    g_RoundPriorityPicked = false;
+    g_RoundPriority.Clear();
+    g_JerkRoundCount.Clear();
+}
+
+public Action CmdProAddRandom(int client, int args)
+{
+    int picked = RollRoundPriority();
+    ReplyToCommand(client, "[抽奖] 本局临时优先名单已重新抽选，人数 %d。", picked);
+    return Plugin_Handled;
+}
+
+bool RandomBlackWhite()
+{
+    int players[MAXPLAYERS];
+    int available = CollectPlayers(players, true);
+    int count = SelectionCount(g_BlackWhiteCount.IntValue, available);
+    for (int i = 0; i < count; i++) SetDrawBlackWhite(PickPlayer(players, i, available));
+    PrintToChatAll("[抽奖] 随机黑白作用于 %d 名生还者。", count);
+    return true;
+}
+
+bool SpawnSpecial(int client, bool tank)
+{
+    if (g_SpawnJobs.Length >= 32)
+    {
+        PrintToChatAll("[抽奖] 特殊感染者生成队列已满。");
+        return false;
+    }
+    float origin[3]; GetClientAbsOrigin(client, origin);
+    int job[4];
+    job[0] = tank;
+    for (int axis = 0; axis < 3; axis++) job[axis+1] = view_as<int>(origin[axis]);
+    g_SpawnJobs.PushArray(job);
+    if (g_SpawnTimer == null)
+        g_SpawnTimer = CreateTimer(g_SpawnInterval.FloatValue, SpawnNextPrize, _, TIMER_FLAG_NO_MAPCHANGE);
+    return true;
+}
+
+public Action SpawnNextPrize(Handle timer)
+{
+    g_SpawnTimer = null;
+    if (!g_Enable.BoolValue || g_ChapterClosing || g_SpawnJobs.Length == 0) return Plugin_Stop;
+    int job[4];
+    g_SpawnJobs.GetArray(0, job);
+    g_SpawnJobs.Erase(0);
+    float origin[3];
+    for (int axis = 0; axis < 3; axis++) origin[axis] = view_as<float>(job[axis+1]);
+    int spawned = job[0] ? L4D2_SpawnTank(origin, NULL_VECTOR) : L4D2_SpawnWitch(origin, NULL_VECTOR);
+    if (spawned <= 0) PrintToChatAll("[抽奖] %s 生成失败，位置或实体数量可能受地图限制。", job[0] ? "Tank" : "Witch");
+    if (g_SpawnJobs.Length > 0)
+        g_SpawnTimer = CreateTimer(g_SpawnInterval.FloatValue, SpawnNextPrize, _, TIMER_FLAG_NO_MAPCHANGE);
+    return Plugin_Stop;
+}
+
+void ResetSpawnQueue()
+{
+    delete g_SpawnTimer;
+    g_SpawnJobs.Clear();
+}
+
+public void EventDrawTeamChange(Event event, const char[] name, bool dontBroadcast)
+{
+    RequestFrame(ClearEffectsAfterTeamChange, event.GetInt("userid"));
+}
+
+public void ClearEffectsAfterTeamChange(int userid)
+{
+    int client = GetClientOfUserId(userid);
+    if (client > 0 && IsClientInGame(client) && GetClientTeam(client) != 2) ClearClientEffects(client);
+}
+
+// ===== Checkpoint doors =====
+
+// Ported from saferoomdoor: checkpoint door_open + door_close, survivor filter,
+// independent direction counters, strict > threshold. No death/kick/ban or hidden movement throttle.
+public void EventDoor(Event event, const char[] name, bool dontBroadcast)
+{
+    if (!event.GetBool("checkpoint")) return;
+    int entity = event.GetInt("entityid", -1);
+    int reference = PropIndex(entity) && IsValidEntity(entity) ? EntIndexToEntRef(entity) : -1;
+    if (reference == -1 || !PropIndex(entity) || g_DoorHookRef[entity] != reference) reference = -1;
+    QueueDoorSignal(event.GetInt("userid"), StrEqual(name, "door_open"), reference);
+}
+// Left 4 DHooks supplies the door state API. Engine events and map outputs supplement Use state changes.
+void HookCheckpointDoor(int entity)
+{
+    if (!PropIndex(entity) || !IsValidEntity(entity)) return;
+    char classname[64]; GetEntityClassname(entity, classname, sizeof(classname));
+    if (!StrEqual(classname, "prop_door_rotating_checkpoint")) return;
+    int reference = EntIndexToEntRef(entity);
+    if (g_DoorHookRef[entity] == reference) return;
+    g_DoorHookRef[entity] = reference; g_DoorUser[entity] = 0;
+    SDKHook(entity, SDKHook_Use, TrackDoorUse);
+    SDKHook(entity, SDKHook_UsePost, TrackDoorStateAfterUse);
+    // Class outputs are registered once; the per-door Use hook tracks attribution.
+}
+int ReadCheckpointDoorState(int entity)
+{
+    if (!PropIndex(entity) || !IsValidEntity(entity) || !HasEntProp(entity, Prop_Data, "m_eDoorState"))
+        return -1;
+    return L4D_GetDoorState(entity);
+}
+
+public Action TrackDoorUse(int entity, int activator, int caller, UseType type, float value)
+{
+    g_DoorUser[entity] = Human(activator) ? GetClientUserId(activator) : 0;
+    g_DoorUseTick[entity] = GetGameTickCount();
+    g_DoorInitialState[entity] = ReadCheckpointDoorState(entity);
+    return Plugin_Continue; // never block or change another plugin's door policy
+}
+public void TrackDoorStateAfterUse(int entity, int activator, int caller, UseType type, float value)
+{
+    if (!Human(activator) || !PropIndex(entity) || g_DoorUseTick[entity] != GetGameTickCount()) return;
+    int before = g_DoorInitialState[entity];
+    int after = ReadCheckpointDoorState(entity);
+    int direction = CheckpointDoorDirection(before, after);
+    if (direction != 0)
+        QueueDoorSignal(GetClientUserId(activator), direction > 0, EntIndexToEntRef(entity));
+}
+
+int CheckpointDoorDirection(int before, int after)
+{
+    // A door completing the same motion is not a new player action.
+    bool wasOpening = before == DOOR_STATE_OPENING_IN_PROGRESS || before == DOOR_STATE_OPENED;
+    bool wasClosing = before == DOOR_STATE_CLOSING_IN_PROGRESS || before == DOOR_STATE_CLOSED;
+    if (wasClosing && (after == DOOR_STATE_OPENING_IN_PROGRESS || after == DOOR_STATE_OPENED)) return 1;
+    if (wasOpening && (after == DOOR_STATE_CLOSING_IN_PROGRESS || after == DOOR_STATE_CLOSED)) return -1;
+    return 0;
+}
+
+public void DoorMovement(const char[] output, int caller, int activator, float delay)
+{
+    if (!PropIndex(caller) || !IsValidEntity(caller) || g_DoorHookRef[caller] != EntIndexToEntRef(caller)) return;
+    int userid = Human(activator) ? GetClientUserId(activator) : 0;
+    if (userid == 0 && GetGameTickCount() - g_DoorUseTick[caller] <= 1)
+        userid = g_DoorUser[caller];
+    g_DoorUser[caller] = 0; // do not attribute later automatic movement to a stale user
+    if (userid > 0) QueueDoorSignal(userid, StrEqual(output, "OnOpen"), EntIndexToEntRef(caller));
+}
+void QueueDoorSignal(int userid, bool opening, int reference)
+{
+    if (userid <= 0 || !g_ConfigReady || g_ChapterClosing || !g_Enable.BoolValue || !g_DoorEnable.BoolValue) return;
+    int signal[4]; signal[0] = userid; signal[1] = opening; signal[2] = GetGameTickCount(); signal[3] = reference;
+    g_DoorSignals.PushArray(signal);
+    if (!g_DoorDispatchPending) { g_DoorDispatchPending = true; RequestFrame(DispatchDoorSignals); }
+}
+public void DispatchDoorSignals(any unused)
+{
+    g_DoorDispatchPending = false;
+    // Snapshot first: synchronous prize effects can produce further signals for the next frame.
+    ArrayList batch = g_DoorSignals.Clone(); g_DoorSignals.Clear();
+    StringMap outputs = new StringMap(), seen = new StringMap();
+    int signal[4], ignored; char key[128];
+    for (int i = 0; i < batch.Length; i++)
+    {
+        batch.GetArray(i, signal);
+        if (signal[3] == -1) continue;
+        Format(key, sizeof(key), "%d:%d:%d", signal[0], signal[1], signal[2]); outputs.SetValue(key, 1);
+    }
+    for (int i = 0; i < batch.Length; i++)
+    {
+        batch.GetArray(i, signal);
+        Format(key, sizeof(key), "%d:%d:%d", signal[0], signal[1], signal[2]);
+        if (signal[3] == -1 && outputs.GetValue(key, ignored)) continue;
+        Format(key, sizeof(key), "%d:%d:%d:%d", signal[0], signal[1], signal[2], signal[3]);
+        if (seen.GetValue(key, ignored)) continue;
+        seen.SetValue(key, 1);
+        ProcessDoorMovement(signal[0], view_as<bool>(signal[1]));
+    }
+    delete outputs; delete seen; delete batch;
+}
+void ProcessDoorMovement(int userid, bool opening)
+{
+    int client = GetClientOfUserId(userid);
+    char name[16]; strcopy(name, sizeof(name), opening ? "door_open" : "door_close");
+    if (!Human(client)) return;
+    if (g_Debug.BoolValue) LogMessage("[Door] client=%N event=%s checkpoint=%d team=%d ready=%d closing=%d priority=%d", client, name, true, GetClientTeam(client), g_ConfigReady, g_ChapterClosing, Priority(client));
+    if (!g_Enable.BoolValue || !g_DoorEnable.BoolValue || !g_ConfigReady || g_ChapterClosing) return;
+    if (GetClientTeam(client) != 2 || !Priority(client)) return;
+    char id[64], key[80]; if (!Auth(client, id, sizeof(id))) return;
+    
+    Format(key, sizeof(key), "%s:%s", id, opening ? "open" : "close");
+    int count; g_Doors.GetValue(key, count);
+    int shown;
+    if (!g_DoorHintShown.GetValue(id, shown))
+    {
+        g_DoorHintShown.SetValue(id, 1);
+        if (g_DoorProgress.BoolValue) PrintToChat(client, "[玩门抽奖] 开门、关门分别累计，分别超过 %d 次自动抽奖。本章不再重复提示。", g_DoorLimit.IntValue);
+    }
+    if (count <= g_DoorLimit.IntValue) count++;
+    if (count > g_DoorLimit.IntValue)
+    {
+        if (!Cooling(client, g_DoorCooldown, g_LastDoor[client], "玩门抽奖", false))
+        {
+            // Commit/reset before applying effects, which may synchronously trigger other game events.
+            g_Doors.SetValue(key, 0);
+            if (PriorityDraw(client, opening ? "开安全门超过次数" : "关安全门超过次数")) { count = 0; g_LastDoor[client] = GetGameTime(); }
+            else if (g_Debug.BoolValue) LogMessage("[Door] prize not drawn; retaining count for %N", client);
+        }
+    }
+    g_Doors.SetValue(key, count);
+
+}
+
+public void OnPluginStart()
+{
+    if (GetEngineVersion() != Engine_Left4Dead2) SetFailState("Only Left 4 Dead 2 is supported.");
+    g_ConfigVars = new ArrayList();
+    g_PriorityIDs = new ArrayList(ByteCountToCells(64));
+    g_DoorHintShown = new StringMap(); g_DoorSignals = new ArrayList(4);
+    g_Credits = new StringMap(); g_Claimed = new StringMap(); g_Doors = new StringMap();
+    RegisterEffectSettings();
+    RegisterRoundSettings();
+    g_Enable = CV("draw_enable", "1", "总开关 0=关闭 1=开启", 0.0, 1.0);
+    g_Enable.AddChangeHook(EnableChanged);
+    g_DoorEnable = CV("draw_door_enable", "1", "优先玩家开关安全门触发开关", 0.0, 1.0);
+    g_ExplosionEnable = CV("draw_explosion_enable", "1", "优先玩家引燃/引爆触发开关", 0.0, 1.0);
+    g_DoorLimit = CV("draw_door_trigger_threshold", "1", "开门与关门分别累计，分别超过此次数抽奖，仅清对应计数", 0.0);
+    g_GrantPriority = CV("draw_normal_credits_per_priority_draw", "1", "每次优先抽奖给每位在线真人增加普通次数");
+    g_GrantChapter = CV("draw_normal_chapter_credits", "3", "每章节每位真人初始普通次数，中途首次加入补领一次");
+    g_NormalFreeze = CV("draw_normal_freeze_duration_seconds", "15", "普通个人冰冻秒数", 0.1, 3600.0);
+    g_PriorityFreeze = CV("draw_priority_freeze_bomb_duration_seconds", "15", "优先冰冻炸弹造成的冰冻秒数", 0.1, 3600.0);
+    g_FreezeCountdown = CV("draw_priority_freeze_bomb_countdown_seconds", "8", "优先冰冻炸弹引爆倒计时秒数", 1.0, 3600.0);
+    g_FreezeRadius = CV("draw_priority_freeze_bomb_radius", "200", "冰冻炸弹半径", 1.0, 10000.0);
+    g_BombCountdown = CV("draw_priority_time_bomb_countdown_seconds", "8", "定时炸弹倒计时秒数", 1.0, 3600.0);
+    g_BombRadius = CV("draw_priority_time_bomb_radius", "200", "定时炸弹半径", 1.0, 10000.0);
+    g_BombDamage = CV("draw_priority_time_bomb_center_damage_percent", "80", "定时炸弹中心伤害，占最大实血百分比，可超过100");
+    g_DrugSeconds = CV("draw_priority_drug_duration_seconds", "30", "个人中毒持续秒数", 0.1, 3600.0);
+    g_MoonGravity = CV("draw_gravity_low_multiplier", "0.1", "个人低重力倍率", 0.01, 8.0);
+    g_MoonSeconds = CV("draw_gravity_low_duration_seconds", "180", "个人低重力秒数", 0.1, 3600.0);
+    g_HeavyGravity = CV("draw_gravity_high_multiplier", "3", "个人高重力倍率，死亡或回合结束解除", 0.01, 8.0);
+    g_HealMin = CV("draw_priority_heal_min_hp", "1", "加血最小值");
+    g_HealMax = CV("draw_priority_heal_max_hp", "99", "加血最大值");
+    g_HurtMin = CV("draw_priority_hurt_min_hp", "1", "扣血最小值");
+    g_HurtMax = CV("draw_priority_hurt_max_hp", "99", "扣血最大值");
+    g_ExplosionCooldown = CV("draw_explosion_cooldown_seconds", "0", "同一玩家同一物品类型触发间隔秒数，0=关闭", 0.0, 3600.0);
+    g_DoorCooldown = CV("draw_door_cooldown_seconds", "0", "每人玩门抽奖冷却秒数，0无冷却，支持小数", 0.0, 3600.0);
+    g_NormalCooldown = CV("draw_normal_cooldown_seconds", "0", "每人普通抽奖冷却秒数，0无冷却，支持小数", 0.0, 3600.0);
+    g_TestCooldown = CV("draw_test_cooldown_seconds", "0", "每人drawpro/drawnrm测试冷却秒数（分别计时），0无冷却，支持小数", 0.0, 3600.0);
+    g_Debug = CV("draw_debug_enable", "0", "触发诊断输出服务器日志，0关闭1开启", 0.0, 1.0);
+    g_DoorProgress = CV("draw_door_progress_hint_enable", "1", "每人每章节仅首次有效开关门提示一次；0关闭提示", 0.0, 1.0);
+    g_JerkDelay = CV("draw_jerk_countdown_seconds", "5", "打胶倒计时秒数，两奖池共用，支持小数", 0.1, 3600.0);
+    g_JerkDamage = CV("draw_jerk_self_damage_hp", "20", "打胶自身扣血，先实血后按倍率扣虚血；0不扣");
+    g_JerkRadius = CV("draw_jerk_infected_damage_radius", "100", "打胶伤害半径，游戏距离单位", 0.0, 10000.0);
+    g_JerkKill = CV("draw_jerk_infected_damage_enable", "1", "是否对范围内感染者结算打胶伤害，0否1是", 0.0, 1.0);
+    g_JerkBile = CV("draw_jerk_bile_survivors_enable", "0", "打胶胆汁作用于生还者", 0.0, 1.0);
+    g_JerkCooldown = CV("draw_jerk_test_cooldown_seconds", "0", "游客jerk off测试冷却秒数，0无冷却，支持小数", 0.0, 3600.0);
+    g_AllTempHealth = CV("draw_priority_all_temp_health_total_hp", "100", "全员指定虚血总量，保留1实血，其余为虚血；存活站立生还者含BOT", 1.0, 10000.0);
+    g_AllNormalCredits = CV("draw_priority_bonus_normal_credits", "3", "全员普通次数奖项额外赠送次数，与每次优先固定赠送叠加");
+    char key[128], desc[160];
+    for (int boss = 0; boss < sizeof(g_BossKeys); boss++)
+    {
+        Format(key, sizeof(key), "draw_%s_kill_pool", g_BossKeys[boss]);
+        g_BossPool[boss] = CV(key, "0", "击杀奖池：0关闭，1普通，2优先", 0.0, 2.0);
+        Format(key, sizeof(key), "draw_%s_kill_weapon_mode", g_BossKeys[boss]);
+        g_BossWeapon[boss] = CV(key, "3", "最后一击：1枪杀，2近战，3两者", 1.0, 3.0);
+        Format(key, sizeof(key), "draw_%s_kill_recipient_mode", g_BossKeys[boss]);
+        g_BossTarget[boss] = CV(key, "1", "发奖对象：1击杀者，2随机人数，3全体合资格生还者", 1.0, 3.0);
+        Format(key, sizeof(key), "draw_%s_kill_random_count", g_BossKeys[boss]);
+        g_BossCount[boss] = CV(key, "1", "随机模式不重复抽取的人数", 1.0, float(MAXPLAYERS));
+    }
+    for (int i = 0; i < P_COUNT; i++)
+    {
+        Format(key, sizeof(key), "draw_priority_weight_%s", g_PKeys[i]);
+        Format(desc, sizeof(desc), "优先奖池：%s，整数权重，0=不参与", g_PNames[i]);
+        g_PWeight[i] = CV(key, "10", desc);
+    }
+    for (int i = 0; i < N_COUNT; i++)
+    {
+        Format(key, sizeof(key), "draw_normal_weight_%s", g_NKeys[i]);
+        Format(desc, sizeof(desc), "普通奖池：%s，整数权重，0=不参与", g_NNames[i]);
+        g_NWeight[i] = CV(key, "10", desc);
+    }
+    for (int i = 0; i < 8; i++)
+    {
+        Format(key, sizeof(key), "draw_explosion_%s_enable", g_ExplosionKeys[i]);
+        Format(desc, sizeof(desc), "%s提示与优先抽奖开关", g_ExplosionNames[i]);
+        g_ExplosionType[i] = CV(key, g_ExplosionDefaults[i], desc, 0.0, 1.0);
+    }
+    RegServerCmd("draw_priority_clear", CmdPriorityClear, "清空优先名单，仅服务器控制台");
+    RegServerCmd("draw_priority_add", CmdPriorityAdd, "添加一个固定格式Steam2 ID，仅服务器控制台");
+    RegConsoleCmd("sm_draw", CmdDraw, "直接消费一次普通机会");
+    RegConsoleCmd("sm_ldw", CmdDrawMenu, "打开可连续操作的普通抽奖菜单");
+    RegAdminCmd("sm_drawadm", CmdDrawAdmin, ADMFLAG_GENERIC, "打开抽奖管理菜单");
+    RegAdminCmd("sm_proaddrnd", CmdProAddRandom, ADMFLAG_GENERIC, "重抽本局临时优先名单");
+    RegAdminCmd("sm_proadd", CmdProAdd, ADMFLAG_GENERIC, "sm_proadd <Steam2 ID>：添加本次运行的优先名单");
+    RegConsoleCmd("sm_drawnrm", CmdDrawNormalTest, "游客测试：免费进行一次普通抽奖");
+    RegConsoleCmd("sm_drawpro", CmdDrawPro, "游客可用的优先抽奖测试，跳过名单，实际结算奖品及全员赠送");
+    RegConsoleCmd("sm_jerk", CmdJerk, "游客测试：聊天输入 !jerk off，启动打胶倒计时");
+    HookEvent("door_open", EventDoor, EventHookMode_Pre);
+    HookEvent("door_close", EventDoor, EventHookMode_Pre);
+    HookEntityOutput("prop_door_rotating_checkpoint", "OnOpen", DoorMovement);
+    HookEntityOutput("prop_door_rotating_checkpoint", "OnClose", DoorMovement);
+    HookEvent("break_prop", EventBreakProp);
+    HookEvent("round_start", EventRoundStart);
+    HookEvent("mission_lost", EventRoundEnd); HookEvent("round_end", EventRoundEnd);
+    HookEvent("map_transition", EventTransition); HookEvent("finale_win", EventTransition);
+    HookEvent("player_death", EventDeath);
+    HookEvent("player_incapacitated", EventTankDefeated, EventHookMode_Pre);
+    HookEvent("player_death", EventTankDefeated, EventHookMode_Pre);
+    HookEvent("tank_spawn", EventTankSpawn);
+    HookEvent("witch_killed", EventWitchDeath);
+    for (int client = 1; client <= MaxClients; client++)
+        if (IsClientInGame(client)) OnClientPutInServer(client);
+    HookEvent("player_team", EventDrawTeamChange);
+    HookEvent("player_bot_replace", EventCountdownReplace);
+    HookEvent("bot_player_replace", EventCountdownReplace);
+    HookEvent("player_left_start_area", EventRoundPriorityStart);
+    HookEvent("player_left_safe_area", EventRoundPriorityStart);
+    HookEventEx("survival_round_start", EventRoundPriorityStart);
+    // Migrate renamed keys, then fill missing settings before loading the CFG files.
+    if (!MigrateDrawSettings("cfg/sourcemod/draw_settings.cfg"))
+    {
+        SetFailState("Cannot safely migrate draw_settings.cfg. Check write permissions or use the current CFG names.");
+        return;
+    }
+    EnsureConfig("draw_settings", 0);
+    EnsureConfig("draw_priority", 1);
+    EnsureConfig("draw_normal", 2);
+    EnsureConfig("draw_priority_memberlist", 3);
+    // SourceMod calls OnConfigsExecuted only after these queued files execute,
+    // including late plugin loads. Do not grant chapter credits before that.
+    AutoExecConfig(false, "draw_settings");
+    AutoExecConfig(false, "draw_priority");
+    AutoExecConfig(false, "draw_normal");
+    AutoExecConfig(false, "draw_priority_memberlist");
+}
+
+bool Human(int client)
+{
+    return client > 0 && client <= MaxClients && IsClientInGame(client) && !IsFakeClient(client);
+}
+bool AliveSurvivor(int client)
+{
+    return client > 0 && client <= MaxClients && IsClientInGame(client) && GetClientTeam(client) == 2 && IsPlayerAlive(client);
+}
+bool Standing(int client)
+{
+    return AliveSurvivor(client) && !GetEntProp(client, Prop_Send, "m_isIncapacitated") && !GetEntProp(client, Prop_Send, "m_isHangingFromLedge");
+}
+bool Auth(int client, char[] id, int size)
+{
+    return Human(client) && GetClientAuthId(client, AuthId_Steam2, id, size);
+}
+bool Priority(int client)
+{
+    char id[64], entry[64];
+    if (!Auth(client, id, sizeof(id))) return false;
+    int selected;
+    if (g_RoundPriority.GetValue(id, selected)) return true;
+    for (int i = 0; i < g_PriorityIDs.Length; i++)
+    {
+        g_PriorityIDs.GetString(i, entry, sizeof(entry));
+        if (StrEqual(id, entry)) return true;
+    }
+    return false;
+}
+public Action CmdPriorityClear(int args)
+{
+    g_PriorityIDs.Clear();
+    return Plugin_Handled;
+}
+public Action CmdPriorityAdd(int args)
+{
+    if (args != 1) { PrintToServer("Usage: draw_priority_add STEAM_x:x:xxx"); return Plugin_Handled; }
+    char id[64]; GetCmdArg(1, id, sizeof(id)); AddPriorityMember(id);
+    return Plugin_Handled;
+}
+int Balance(const char[] id)
+{
+    int value; g_Credits.GetValue(id, value); return value;
+}
+void AddCredit(const char[] id, int amount)
+{
+    int old = Balance(id);
+    // Saturation prevents integer overflow without imposing a gameplay cap.
+    g_Credits.SetValue(id, amount > 2147483647 - old ? 2147483647 : old + amount);
+}
+void ClaimChapter(int client)
+{
+    if (!g_ConfigReady || g_ChapterClosing || !g_Enable.BoolValue) return;
+    char id[64]; if (!Auth(client, id, sizeof(id))) return;
+    int claimed;
+    if (g_Claimed.GetValue(id, claimed)) return;
+    g_Claimed.SetValue(id, 1);
+    AddCredit(id, g_GrantChapter.IntValue);
+    PrintToChat(client, "\x04[抽奖]\x01 本章初始次数 +%d，当前 %d 次。输入 !ldw 抽奖。", g_GrantChapter.IntValue, Balance(id));
+}
+public void OnClientPostAdminCheck(int client)
+{
+    ClaimChapter(client);
+    ScheduleRoundPriority();
+}
+public void OnConfigsExecuted()
+{
+    g_ConfigReady = true;
+    int priorityTotal, normalTotal;
+    for (int i = 0; i < P_COUNT; i++) priorityTotal += g_PWeight[i].IntValue;
+    for (int i = 0; i < N_COUNT; i++) normalTotal += g_NWeight[i].IntValue;
+    PrintToServer("[Dual Draw] CFG loaded: enable=%d, chapter=%d, grant=%d, priority total=%d, normal total=%d, IDs=%d",
+        g_Enable.IntValue, g_GrantChapter.IntValue, g_GrantPriority.IntValue, priorityTotal, normalTotal, g_PriorityIDs.Length);
+    for (int i = 1; i <= MaxClients; i++) ClaimChapter(i);
+    ScanProps();
+    ScheduleRoundPriority();
+}
+public void OnMapStart()
+{
+    PrecacheModel("models/infected/hulk.mdl", true);
+    PrecacheModel("models/infected/witch.mdl", true);
+    ResetEffects();
+    ResetRoundPriority();
+    g_Credits.Clear(); g_Claimed.Clear(); g_Doors.Clear(); g_DoorHintShown.Clear(); g_DoorSignals.Clear();
+    g_ConfigReady = false; g_ChapterClosing = false;
+    for (int e = 0; e < ENTITY_LIMIT; e++) { g_EntityType[e] = 0; g_LastAttacker[e] = 0; g_EntityConsumed[e] = false; }
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        g_TankTerminalUser[i] = 0;
+        ForgetBossHit(i);
+        g_LastNormalTest[i] = g_LastJerk[i] = g_LastDoor[i] = g_LastNormal[i] = g_LastTest[i] = -99999.0;
+    }
+    for (int i = 1; i <= MaxClients; i++)
+        for (int t = 0; t < 8; t++) g_LastExplosion[i][t] = -99999.0;
+}
+public void OnMapEnd()
+{
+    ClearJerkHud();
+    ResetEffects();
+    ResetRoundPriority();
+    g_ConfigReady = false;
+}
+
+public void OnPluginEnd()
+{
+    ClearJerkHud();
+    ResetEffects();
+}
+public void OnClientDisconnect(int client)
+{
+    ClearClientEffects(client);
+    g_LastNormalTest[client] = g_LastJerk[client] = g_LastDoor[client] = g_LastNormal[client] = g_LastTest[client] = -99999.0;
+    for (int t = 0; t < 8; t++) g_LastExplosion[client][t] = -99999.0;
+    // SteamID balances and claim flags intentionally survive disconnects.
+}
+public void EventRoundStart(Event event, const char[] name, bool dontBroadcast)
+{
+    ResetEffects();
+    ResetRoundPriority();
+    g_ChapterClosing = false;
+    ScheduleRoundPriority();
+    for (int i = 1; i <= MaxClients; i++) ClaimChapter(i);
+    ScanProps();
+}
+public void EventRoundEnd(Event event, const char[] name, bool dontBroadcast) { ResetEffects(); }
+public void EventTransition(Event event, const char[] name, bool dontBroadcast)
+{
+    g_ChapterClosing = true;
+    ResetEffects();
+    g_Credits.Clear(); g_Claimed.Clear(); g_Doors.Clear(); g_DoorHintShown.Clear(); g_DoorSignals.Clear();
+}
+public void EventDeath(Event event, const char[] name, bool dontBroadcast)
+{
+    int client = GetClientOfUserId(event.GetInt("userid"));
+    if (client > 0) ClearClientEffects(client);
+}
+public void EnableChanged(ConVar convar, const char[] oldValue, const char[] newValue)
+{
+    if (!convar.BoolValue) { ResetEffects(); }
+    else for (int i = 1; i <= MaxClients; i++) ClaimChapter(i);
+}
+
+public Action CmdDraw(int client, int args)
+{
+    DrawUsingCredit(client);
+    return Plugin_Handled;
+}
+
+public Action CmdDrawMenu(int client, int args)
+{
+    DisplayDrawMenu(client);
+    return Plugin_Handled;
+}
+
+void DisplayDrawMenu(int client)
+{
+    if (!Human(client) || IsClientInKickQueue(client)) return;
+    ClaimChapter(client);
+    char id[64];
+    if (!Auth(client, id, sizeof(id))) return;
+    Menu menu = new Menu(DrawMenu);
+    menu.SetTitle("普通抽奖\n剩余次数：%d", Balance(id));
+    menu.AddItem("draw", "抽一次");
+    menu.Display(client, MENU_TIME_FOREVER);
+}
+
+public int DrawMenu(Menu menu, MenuAction action, int client, int selection)
+{
+    if (action == MenuAction_End) delete menu;
+    else if (action == MenuAction_Select)
+    {
+        DrawUsingCredit(client);
+        DisplayDrawMenu(client);
+    }
+    return 0;
+}
+
+void DrawUsingCredit(int client)
+{
+    if (Human(client)) ClaimChapter(client);
+    if (!Human(client)) return;
+    if (!g_Enable.BoolValue || !g_ConfigReady || g_ChapterClosing) { PrintToChat(client, "[抽奖] 当前不可抽奖。"); return; }
+    if (!Standing(client)) { PrintToChat(client, "[抽奖] 次数保留，请在存活、站立的幸存者状态抽取。"); return; }
+    char id[64]; if (!Auth(client, id, sizeof(id))) return;
+    int count = Balance(id);
+    if (count <= 0) { PrintToChat(client, "[抽奖] 没有普通抽奖次数。"); return; }
+    if (Cooling(client, g_NormalCooldown, g_LastNormal[client], "普通抽奖", true)) return;
+    int prize = Roll(false);
+    if (prize < 0) { PrintToChat(client, "[抽奖] 普通奖池权重全部为0，未扣次数。"); return; }
+    g_Credits.SetValue(id, count - 1);
+    bool success = ApplyNormal(client, prize);
+    if (!success) { AddCredit(id, 1); PrintToChat(client, "[抽奖] 奖项执行失败，已退还次数。"); }
+    else { g_LastNormal[client] = GetGameTime(); PrintToChatAll("\x04[普通抽奖]\x03 %N\x01 抽到：%s", client, g_NNames[prize]); }
+}
+
+int Roll(bool priority)
+{
+    int total, count = priority ? P_COUNT : N_COUNT;
+    for (int i = 0; i < count; i++) total += priority ? g_PWeight[i].IntValue : g_NWeight[i].IntValue;
+    if (total <= 0) return -1;
+    int pick = GetRandomInt(1, total), cumulative;
+    for (int i = 0; i < count; i++)
+    {
+        cumulative += priority ? g_PWeight[i].IntValue : g_NWeight[i].IntValue;
+        if (pick <= cumulative) return i;
+    }
+    return -1;
+}
+public Action CmdDrawPro(int client, int args)
+{
+    if (!Human(client)) { ReplyToCommand(client, "[抽奖] 请由游戏内真人玩家执行 !drawpro。"); return Plugin_Handled; }
+    if (!g_ConfigReady || !g_Enable.BoolValue || g_ChapterClosing)
+    {
+        ReplyToCommand(client, "[抽奖] 配置未就绪、插件关闭或章节已结束，无法测试。");
+        return Plugin_Handled;
+    }
+    if (!Standing(client))
+    {
+        ReplyToCommand(client, "[抽奖] 请在存活、站立的幸存者状态测试优先奖池。");
+        return Plugin_Handled;
+    }
+    if (RollTotal(true) <= 0)
+    {
+        ReplyToCommand(client, "[抽奖] 优先奖池总权重为0，未抽奖、未发赠送次数。");
+        return Plugin_Handled;
+    }
+    if (Cooling(client, g_TestCooldown, g_LastTest[client], "测试抽奖", true)) return Plugin_Handled;
+    if (PriorityDraw(client, "使用 !drawpro 测试", true)) g_LastTest[client] = GetGameTime();
+    return Plugin_Handled;
+}
+int RollTotal(bool priority)
+{
+    int total, count = priority ? P_COUNT : N_COUNT;
+    for (int i = 0; i < count; i++) total += priority ? g_PWeight[i].IntValue : g_NWeight[i].IntValue;
+    return total;
+}
+bool PriorityDraw(int client, const char[] reason, bool test = false)
+{
+    if (!g_Enable.BoolValue || !g_ConfigReady || g_ChapterClosing || !Human(client) || (!test && !Priority(client))) return false;
+    int prize = Roll(true); if (prize < 0) return false;
+    AwardPriorityPrize(client, prize, reason);
+    return true;
+}
+
+void AwardPriorityPrize(int client, int prize, const char[] reason)
+{
+    // Grant before applying a lethal result; all currently connected humans get the grant.
+    int amount = g_GrantPriority.IntValue;
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        ClaimChapter(i);
+        char id[64]; if (!Auth(i, id, sizeof(id))) continue;
+        AddCredit(id, amount);
+        // Credit is reflected in the single public result announcement.
+    }
+    char message[256]; Format(message, sizeof(message), "%N：%s\n优先抽奖：%s", client, reason, g_PNames[prize]);
+    PrintToChatAll("\x04[优先抽奖]\x03 %N\x01 因%s，抽到：%s（在线真人普通次数 +%d）", client, reason, g_PNames[prize], amount);
+    PrintHintTextToAll("%s", message);
+    if (!ApplyPriority(client, prize)) PrintToChatAll("[优先抽奖] 本次奖项未生效（角色非站立幸存者，或生成位置/实体受限）。");
+}
+
+// Explosion recognition follows the supplied announcer's model/attacker attribution.
+// It is self-contained: no parsing chat text and no dependency on another plugin's CVars.
+bool PropIndex(int entity) { return entity > MaxClients && entity < ENTITY_LIMIT; }
+public void OnEntityCreated(int entity, const char[] classname)
+{
+    if (!PropIndex(entity)) return;
+    ForgetBossHit(entity);
+    if (StrEqual(classname, "witch")) SDKHook(entity, SDKHook_SpawnPost, HookBossWitch);
+    g_DoorHookRef[entity] = 0;
+    g_DoorUser[entity] = 0;
+    g_EntityType[entity] = 0; g_LastAttacker[entity] = 0; g_EntityConsumed[entity] = false;
+    if (StrEqual(classname, "weapon_gascan") || StrContains(classname, "prop_") == 0 || StrEqual(classname, "physics_prop"))
+        { SDKHook(entity, SDKHook_SpawnPost, PropSpawned); RequestFrame(InspectProp, EntIndexToEntRef(entity)); }
+}
+public void OnEntityDestroyed(int entity)
+{
+    // Snapshot remains readable by late break_prop; OnEntityCreated clears reused slots.
+}
+void ScanProps()
+{
+    for (int entity = MaxClients + 1; entity < GetMaxEntities() && entity < ENTITY_LIMIT; entity++)
+        if (IsValidEntity(entity)) RequestFrame(InspectProp, EntIndexToEntRef(entity));
+}
+public void InspectProp(any reference)
+{
+    int entity = EntRefToEntIndex(reference);
+    HookCheckpointDoor(entity);
+    HookBossWitch(entity);
+    if (!PropIndex(entity) || !IsValidEntity(entity) || g_EntityType[entity] != 0) return;
+    char classname[64]; GetEntityClassname(entity, classname, sizeof(classname));
+    if (!StrEqual(classname, "weapon_gascan") && StrContains(classname, "prop_") != 0 && !StrEqual(classname, "physics_prop")) return;
+    // Also recognize plugin-created visible props; HammerID -1 is not a cooldown.
+    int rgba[4]; GetEntityRenderColor(entity, rgba[0], rgba[1], rgba[2], rgba[3]);
+    RenderMode mode = GetEntityRenderMode(entity);
+    if (mode == RENDER_NONE || (mode == RENDER_TRANSCOLOR && rgba[3] == 0)) return;
+    char model[PLATFORM_MAX_PATH]; GetEntPropString(entity, Prop_Data, "m_ModelName", model, sizeof(model));
+    for (int type = 0; type < 8; type++)
+    {
+        if (!StrEqual(model, g_Models[type], false)) continue;
+        g_EntityType[entity] = type + 1;
+        SDKHook(entity, SDKHook_OnTakeDamage, PropDamage);
+        if (StrEqual(classname, "weapon_gascan")) HookSingleEntityOutput(entity, "OnKilled", PropKilled, true);
+        break;
+    }
+}
+public Action PropDamage(int victim, int &attacker, int &inflictor, float &damage, int &damagetype)
+{
+    if (Human(attacker)) g_LastAttacker[victim] = GetClientUserId(attacker);
+    return Plugin_Continue;
+}
+public void PropKilled(const char[] output, int caller, int activator, float delay)
+{
+    if (!PropIndex(caller)) return;
+    if (Human(activator)) g_LastAttacker[caller] = GetClientUserId(activator);
+    ExplosionNotice(caller, GetClientOfUserId(g_LastAttacker[caller]));
+}
+public void EventBreakProp(Event event, const char[] name, bool dontBroadcast)
+{
+    int entity = event.GetInt("entindex"); if (!PropIndex(entity)) return;
+    int client = GetClientOfUserId(event.GetInt("userid"));
+    if (!Human(client)) client = GetClientOfUserId(g_LastAttacker[entity]);
+    ExplosionNotice(entity, client);
+}
+void ExplosionNotice(int entity, int client)
+{
+    int type = g_EntityType[entity] - 1;
+    if (type < 0 || g_EntityConsumed[entity] || !Human(client)) return;
+    g_EntityConsumed[entity] = true; // one object, one event even when OnKilled + break_prop both fire
+    if (g_Debug.BoolValue) LogMessage("[Explosion] client=%N entity=%d type=%d priority=%d", client, entity, type, Priority(client));
+    if (!g_Enable.BoolValue || !g_ExplosionEnable.BoolValue || !g_ExplosionType[type].BoolValue || !g_ConfigReady || g_ChapterClosing) return;
+    PrintToChatAll("\x04[提示]\x03 %N\x01 %s！", client, g_ExplosionNames[type]);
+    if (!Priority(client)) return;
+    if (Cooling(client, g_ExplosionCooldown, g_LastExplosion[client][type], "物品抽奖", true)) return;
+    if (PriorityDraw(client, g_ExplosionNames[type])) g_LastExplosion[client][type] = GetGameTime();
+}
+
+bool Cheat(int client, const char[] command, const char[] argument)
+{
+    int flags = GetCommandFlags(command); if (flags == INVALID_FCVAR_FLAGS) return false;
+    SetCommandFlags(command, flags & ~FCVAR_CHEAT);
+    FakeClientCommand(client, "%s %s", command, argument);
+    SetCommandFlags(command, flags);
+    return true;
+}
+int RandomRange(ConVar low, ConVar high)
+{
+    int a = low.IntValue, b = high.IntValue;
+    return GetRandomInt(a < b ? a : b, a < b ? b : a);
+}
+bool ApplyPriority(int client, int prize)
+{
+    if (prize == 17) return RandomBlackWhite();
+    if (prize == 13)
+    {
+        for (int i = 1; i <= MaxClients; i++)
+            if (Standing(i))
+            {
+                float total = g_AllTempHealth.FloatValue;
+                if (total < 1.0) total = 1.0;
+                SetEntityHealth(i, 1);
+                SetEntPropFloat(i, Prop_Send, "m_healthBuffer", total - 1.0);
+                SetEntPropFloat(i, Prop_Send, "m_healthBufferTime", GetGameTime());
+                if (g_TempBlackWhite.BoolValue) SetDrawBlackWhite(i);
+            }
+        return true;
+    }
+    if (prize == 14)
+    {
+        for (int i = 1; i <= MaxClients; i++)
+        {
+            char id[64]; if (Auth(i, id, sizeof(id))) AddCredit(id, g_AllNormalCredits.IntValue);
+        }
+        return true;
+    }
+    if (prize == 15)
+    {
+        bool started;
+        for (int i = 1; i <= MaxClients; i++)
+            if (StartJerk(i, true)) started = true;
+        return started;
+    }
+    if (prize == 16)
+    {
+        if (!Human(client) || IsClientInKickQueue(client)) return false;
+        KickClient(client, "你抽中了踢出房间，可以重新加入。");
+        return true;
+    }
+    if (prize == 12) return StartJerk(client);
+    if (prize != 0 && !Standing(client)) return false;
+    switch (prize)
+    {
+        case 0: return true;
+        case 1:
+        {
+            delete g_DrugTimer[client];
+            g_DrugUntil[client] = GetGameTime() + g_DrugSeconds.FloatValue;
+            g_DrugTimer[client] = CreateTimer(0.2, DrugTick, GetClientUserId(client), TIMER_REPEAT);
+        }
+        case 2: { ToggleBomb(client, true); }
+        case 3: { ToggleBomb(client, false); }
+        case 4: return SpawnSpecial(client, true);
+        case 5: return SpawnSpecial(client, false);
+        case 6: ApplyGravityPrize(client, true);
+        case 7: ApplyGravityPrize(client, false);
+        case 8: ForcePlayerSuicide(client);
+        case 9:
+        {
+            int hp = GetClientHealth(client), maxhp = GetEntProp(client, Prop_Data, "m_iMaxHealth");
+            int value = hp + RandomRange(g_HealMin, g_HealMax);
+            if (value > maxhp) value = maxhp;
+            if (value < hp) value = hp;
+            SetEntityHealth(client, value);
+        }
+        case 10:
+        {
+            int hp = GetClientHealth(client) - RandomRange(g_HurtMin, g_HurtMax);
+            SetEntityHealth(client, hp < 1 ? 1 : hp);
+        }
+        case 11:
+        {
+            for (int slot = 0; slot < 5; slot++)
+            {
+                int weapon;
+                while ((weapon = GetPlayerWeaponSlot(client, slot)) > MaxClients)
+                {
+                    if (!RemovePlayerItem(client, weapon)) break;
+                    RemoveEntity(weapon);
+                }
+            }
+        }
+    }
+    return true;
+}
+bool ApplyNormal(int client, int prize)
+{
+    if (prize == 38) return RefillDrawAmmo(client);
+    if (prize == 39)
+    {
+        L4D2_UseAdrenaline(client, g_AdrenalineSeconds.FloatValue, false, true);
+        return true;
+    }
+    if (prize == 35) return PriorityDraw(client, "普通奖池获得优先抽奖", true);
+    if (prize == 34) return StartJerk(client);
+    if (prize >= 3 && prize <= 30) return Cheat(client, "give", g_NKeys[prize]);
+    switch (prize)
+    {
+        case 0:
+        {
+            for (int i = 1; i <= MaxClients; i++)
+                if (Standing(i)) SetEntityHealth(i, GetEntProp(i, Prop_Data, "m_iMaxHealth"));
+        }
+        case 1: ClearCommonInfected();
+        case 2: ClearAllInfected();
+        case 36: ApplyGravityPrize(client, true);
+        case 37: ApplyGravityPrize(client, false);
+        case 31: return SpawnSpecial(client, false);
+        case 32: { Cheat(client, "z_spawn", "mob"); return Cheat(client, "z_spawn", "mob"); }
+        case 33: Freeze(client, g_NormalFreeze.FloatValue);
+    }
+    return true;
+}
+
+void Freeze(int client, float seconds)
+{
+    if (!AliveSurvivor(client)) return;
+    if (g_FreezeTimer[client] == null) g_OldMove[client] = GetEntityMoveType(client);
+    delete g_FreezeTimer[client];
+    SetEntityMoveType(client, MOVETYPE_NONE);
+    g_FreezeTimer[client] = CreateTimer(seconds, Unfreeze, GetClientUserId(client));
+}
+public Action Unfreeze(Handle timer, any userid)
+{
+    int client = GetClientOfUserId(userid);
+    if (client > 0)
+    {
+        g_FreezeTimer[client] = null;
+        if (IsPlayerAlive(client) && GetEntityMoveType(client) == MOVETYPE_NONE) SetEntityMoveType(client, g_OldMove[client]);
+    }
+    return Plugin_Stop;
+}
+void SetGravityEffect(int client, float gravity, float seconds)
+{
+    if (!g_HasGravity[client]) { g_OldGravity[client] = GetEntityGravity(client); g_HasGravity[client] = true; }
+    delete g_GravityTimer[client]; SetEntityGravity(client, gravity);
+    if (seconds > 0.0) g_GravityTimer[client] = CreateTimer(seconds, GravityBack, GetClientUserId(client));
+}
+public Action GravityBack(Handle timer, any userid)
+{
+    int client = GetClientOfUserId(userid);
+    if (client > 0)
+    {
+        g_GravityTimer[client] = null;
+        if (g_HasGravity[client]) SetEntityGravity(client, g_OldGravity[client]);
+        g_HasGravity[client] = false;
+    }
+    return Plugin_Stop;
+}
+void ResetRoll(int client)
+{
+    float angles[3]; GetClientEyeAngles(client, angles); angles[2] = 0.0;
+    TeleportEntity(client, NULL_VECTOR, angles, NULL_VECTOR);
+}
+public Action DrugTick(Handle timer, any userid)
+{
+    int client = GetClientOfUserId(userid);
+    if (client <= 0) return Plugin_Stop;
+    if (!AliveSurvivor(client) || GetGameTime() >= g_DrugUntil[client])
+    {
+        g_DrugTimer[client] = null; ResetRoll(client); return Plugin_Stop;
+    }
+    float angles[3]; GetClientEyeAngles(client, angles);
+    angles[2] = Sine(GetGameTime() * 4.0) * 20.0;
+    TeleportEntity(client, NULL_VECTOR, angles, NULL_VECTOR);
+    return Plugin_Continue;
+}
+void ClearClientEffects(int client)
+{
+    if (IsClientInGame(client))
+    {
+        if (g_FreezeTimer[client] != null && IsPlayerAlive(client) && GetEntityMoveType(client) == MOVETYPE_NONE)
+            SetEntityMoveType(client, g_OldMove[client]);
+        if (g_HasGravity[client]) SetEntityGravity(client, g_OldGravity[client]);
+        if (g_DrugTimer[client] != null) ResetRoll(client);
+    }
+    ClearCountdowns(client);
+    delete g_FreezeTimer[client]; delete g_GravityTimer[client]; delete g_DrugTimer[client];
+    g_HasGravity[client] = false;
+}
+void ResetEffects()
+{
+    ResetSpawnQueue();
+    for (int i = 1; i <= MaxClients; i++) ClearClientEffects(i);
+}
+
+// kind: 0=settings, 1=priority weights, 2=normal weights, 3=member list.
+void EnsureConfig(const char[] filename, int kind)
+{
+    char path[PLATFORM_MAX_PATH];
+    Format(path, sizeof(path), "cfg/sourcemod/%s.cfg", filename);
+    if (FileExists(path)) { if (kind != 3) AppendMissingConfig(path, kind); return; }
+    if (!DirExists("cfg/sourcemod") && !CreateDirectory("cfg/sourcemod", 511))
+    {
+        SetFailState("Cannot create cfg/sourcemod directory");
+        return;
+    }
+    File file = OpenFile(path, "w");
+    if (file == null) { SetFailState("Cannot create %s", path); return; }
+    file.WriteLine("// Dual Draw %s - missing files are generated once; existing files are preserved.", VERSION);
+    if (kind == 3)
+    {
+        file.WriteLine("// Server-only list commands, not CVars. Add one Steam2 ID per line.");
+        file.WriteLine("draw_priority_clear");
+        file.WriteLine("// draw_priority_add \"STEAM_1:0:12345678\"");
+        delete file;
+        return;
+    }
+    else if (kind != 0) file.WriteLine("// Integer weights: probability = weight / sum of weights in THIS pool. 0=excluded.");
+    char name[128], value[64], description[256];
+    for (int i = 0; i < g_ConfigVars.Length; i++)
+    {
+        ConVar cvar = view_as<ConVar>(g_ConfigVars.Get(i));
+        cvar.GetName(name, sizeof(name));
+        int category = 0;
+        if (StrContains(name, "draw_priority_weight_") == 0) category = 1;
+        else if (StrContains(name, "draw_normal_weight_") == 0) category = 2;
+        if (category != kind) continue;
+        cvar.GetDefault(value, sizeof(value));
+        cvar.GetDescription(description, sizeof(description));
+        file.WriteLine("// %s", description);
+        file.WriteLine("%s \"%s\"", name, value);
+        file.WriteLine("");
+    }
+    delete file;
+}
+
+public void PropSpawned(int entity) { RequestFrame(InspectProp, EntIndexToEntRef(entity)); }
+
+bool Cooling(int client, ConVar cvar, float last, const char[] label, bool notify)
+{
+    float seconds = cvar.FloatValue;
+    if (seconds <= 0.0) return false;
+    float remaining = seconds - (GetGameTime() - last);
+    if (remaining <= 0.0) return false;
+    if (notify) PrintToChat(client, "[抽奖] %s 冷却剩余 %.2f 秒。", label, remaining);
+    if (g_Debug.BoolValue) LogMessage("[Cooldown] %N %s remaining=%.3f configured=%.3f", client, label, remaining, seconds);
+    return true;
+}
+
+public Action CmdJerk(int client, int args)
+{
+    char argument[32]; GetCmdArgString(argument, sizeof(argument)); TrimString(argument);
+    if (!StrEqual(argument, "off", false)) { ReplyToCommand(client, "[打胶] 用法：聊天 !jerk off，控制台 sm_jerk off。"); return Plugin_Handled; }
+    if (!Human(client) || !Standing(client)) { ReplyToCommand(client, "[打胶] 仅游戏内存活、站立的真人生还者可测试。"); return Plugin_Handled; }
+    if (!g_Enable.BoolValue || !g_ConfigReady || g_ChapterClosing) { ReplyToCommand(client, "[打胶] 插件未开启、配置未就绪或章节已结束。"); return Plugin_Handled; }
+    if (Cooling(client, g_JerkCooldown, g_LastJerk[client], "打胶测试", true)) return Plugin_Handled;
+    if (StartJerk(client)) g_LastJerk[client] = GetGameTime();
+    return Plugin_Handled;
+}
+// Upgrade existing configs without rewriting any existing values or member commands.
+void AppendMissingConfig(const char[] path, int kind)
+{
+    File file = OpenFile(path, "r");
+    if (file == null) { LogError("Cannot read existing config %s", path); return; }
+    StringMap present = new StringMap();
+    char line[1024], name[128];
+    while (file.ReadLine(line, sizeof(line)))
+    {
+        CleanDrawCfgLine(line);
+        if (!line[0] || StrContains(line, "//") == 0) continue;
+        BreakString(line, name, sizeof(name));
+        ToLowerDrawKey(name);
+        present.SetValue(name, 1);
+    }
+    delete file;
+    file = OpenFile(path, "a");
+    if (file == null) { delete present; LogError("Cannot append missing CVars to %s", path); return; }
+    char value[64], description[256]; int ignored;
+    for (int i = 0; i < g_ConfigVars.Length; i++)
+    {
+        ConVar cvar = view_as<ConVar>(g_ConfigVars.Get(i));
+        cvar.GetName(name, sizeof(name));
+        int category;
+        if (StrContains(name, "draw_priority_weight_") == 0) category = 1;
+        else if (StrContains(name, "draw_normal_weight_") == 0) category = 2;
+        if (category != kind || present.GetValue(name, ignored)) continue;
+        cvar.GetDefault(value, sizeof(value)); cvar.GetDescription(description, sizeof(description));
+        file.WriteLine(""); file.WriteLine("// Added by Dual Draw %s: %s", VERSION, description);
+        file.WriteLine("%s \"%s\"", name, value);
+    }
+    delete file; delete present;
+}
+
+void AddPriorityMember(const char[] id)
+{
+    g_PriorityIDs.PushString(id);
+}
+
+public Action CmdProAdd(int client, int args)
+{
+    if (args != 1)
+    {
+        ReplyToCommand(client, "用法：sm_proadd <Steam2 ID>");
+        return Plugin_Handled;
+    }
+    char id[64];
+    GetCmdArg(1, id, sizeof(id));
+    AddPriorityMember(id);
+    ReplyToCommand(client, "[抽奖] 已加入运行名单：%s。永久保留请写入名单 CFG。", id);
+    return Plugin_Handled;
+}
+
+bool FreeNormalDraw(int client, const char[] reason)
+{
+    if (!Human(client) || !Standing(client) || IsClientInKickQueue(client)) return false;
+    int prize = Roll(false);
+    if (prize < 0) return false;
+    if (!ApplyNormal(client, prize))
+    {
+        PrintToChat(client, "[普通抽奖] 奖项执行失败。");
+        return false;
+    }
+    PrintToChatAll("\x04[普通抽奖]\x03 %N\x01 因%s，抽到：%s", client, reason, g_NNames[prize]);
+    return true;
+}
+
+public Action CmdDrawNormalTest(int client, int args)
+{
+    if (!Human(client) || !Standing(client) || !g_ConfigReady || !g_Enable.BoolValue || g_ChapterClosing)
+    {
+        ReplyToCommand(client, "[抽奖] 当前无法测试，请由站立的真人生还者在章节进行中使用。");
+        return Plugin_Handled;
+    }
+    if (RollTotal(false) <= 0)
+    {
+        ReplyToCommand(client, "[抽奖] 普通奖池总权重为0。");
+        return Plugin_Handled;
+    }
+    if (!Cooling(client, g_TestCooldown, g_LastNormalTest[client], "普通测试抽奖", true)
+        && FreeNormalDraw(client, "使用 !drawnrm 测试"))
+    {
+        g_LastNormalTest[client] = GetGameTime();
+    }
+    return Plugin_Handled;
+}
+
+void ApplyGravityPrize(int client, bool low)
+{
+    SetGravityEffect(client, low ? g_MoonGravity.FloatValue : g_HeavyGravity.FloatValue,
+        low ? g_MoonSeconds.FloatValue : 0.0);
+}
+
+void ClearCommonInfected()
+{
+    int entity = -1;
+    while ((entity = FindEntityByClassname(entity, "infected")) != -1) RemoveEntity(entity);
+}
+
+void ClearAllInfected()
+{
+    g_ClearingInfected = true;
+    ClearCommonInfected();
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        if (!IsClientInGame(client) || GetClientTeam(client) != INFECTED_TEAM) continue;
+        if (GetEntProp(client, Prop_Send, "m_zombieClass") == TANK_CLASS)
+        {
+            if (IsPlayerAlive(client)) ForcePlayerSuicide(client);
+        }
+        else if (IsFakeClient(client) && !IsClientInKickQueue(client))
+        {
+            KickClient(client, "抽奖清除特感BOT");
+        }
+    }
+    int witch = -1;
+    while ((witch = FindEntityByClassname(witch, "witch")) != -1)
+    {
+        int hp = GetEntProp(witch, Prop_Data, "m_iHealth");
+        if (hp > 0) SDKHooks_TakeDamage(witch, 0, 0, float(hp) + 1.0, DMG_GENERIC);
+    }
+    g_ClearingInfected = false;
+}
+
+void ForgetBossHit(int entity)
+{
+    g_BossHitUser[entity] = 0;
+    g_BossHitKind[entity] = 0;
+    g_BossHitTick[entity] = -1;
+}
+
+public void OnClientPutInServer(int client)
+{
+    g_TankTerminalUser[client] = 0;
+    ForgetBossHit(client);
+    g_LastNormalTest[client] = -99999.0;
+    SDKHook(client, SDKHook_OnTakeDamageAlive, TrackBossDamage);
+}
+
+void HookBossWitch(int entity)
+{
+    if (!PropIndex(entity) || !IsValidEntity(entity)) return;
+    char classname[32];
+    GetEntityClassname(entity, classname, sizeof(classname));
+    if (!StrEqual(classname, "witch")) return;
+    int reference = EntIndexToEntRef(entity);
+    if (g_WitchHookRef[entity] == reference) return;
+    g_WitchHookRef[entity] = reference;
+    SDKHook(entity, SDKHook_OnTakeDamage, TrackBossDamage);
+}
+
+int BossWeaponKind(L4D2WeaponId weaponId)
+{
+    switch (weaponId)
+    {
+        case L4D2WeaponId_Melee, L4D2WeaponId_Chainsaw: return WEAPON_MELEE;
+        case L4D2WeaponId_Pistol, L4D2WeaponId_Smg, L4D2WeaponId_Pumpshotgun,
+             L4D2WeaponId_Autoshotgun, L4D2WeaponId_Rifle, L4D2WeaponId_HuntingRifle,
+             L4D2WeaponId_SmgSilenced, L4D2WeaponId_ShotgunChrome, L4D2WeaponId_RifleDesert,
+             L4D2WeaponId_SniperMilitary, L4D2WeaponId_ShotgunSpas, L4D2WeaponId_GrenadeLauncher,
+             L4D2WeaponId_RifleAK47, L4D2WeaponId_PistolMagnum, L4D2WeaponId_SmgMP5,
+             L4D2WeaponId_RifleSG552, L4D2WeaponId_SniperAWP, L4D2WeaponId_SniperScout,
+             L4D2WeaponId_RifleM60, L4D2WeaponId_Machinegun: return WEAPON_GUN;
+    }
+    return 0;
+}
+
+public Action TrackBossDamage(int victim, int &attacker, int &inflictor, float &damage, int &damageType, int &weapon,
+    float damageForce[3], float damagePosition[3])
+{
+    int boss = victim <= MaxClients ? BOSS_TANK : BOSS_WITCH;
+    if (g_BossPool[boss].IntValue == 0) return Plugin_Continue;
+    if (boss == BOSS_TANK && (GetClientTeam(victim) != INFECTED_TEAM
+        || GetEntProp(victim, Prop_Send, "m_zombieClass") != TANK_CLASS)) return Plugin_Continue;
+    ForgetBossHit(victim);
+    if (damage <= 0.0 || !Human(attacker) || GetClientTeam(attacker) != 2) return Plugin_Continue;
+
+    int kind;
+    if (weapon > MaxClients && IsValidEntity(weapon) && (damageType & (DMG_BURN | DMG_DIRECT)) == 0)
+        kind = BossWeaponKind(L4D2_GetWeaponId(weapon));
+    if (kind == 0 && (damageType & DMG_BULLET) != 0) kind = WEAPON_GUN;
+    if (kind == 0 && (damageType & DMG_SLASH) != 0 && attacker == inflictor) kind = WEAPON_MELEE;
+    if (kind == 0 && inflictor > MaxClients && IsValidEntity(inflictor))
+    {
+        char classname[40]; GetEntityClassname(inflictor, classname, sizeof(classname));
+        if (StrEqual(classname, "grenade_launcher_projectile")) kind = WEAPON_GUN;
+    }
+    g_BossHitTick[victim] = GetGameTickCount();
+    g_BossHitUser[victim] = GetClientUserId(attacker);
+    g_BossHitKind[victim] = kind;
+    return Plugin_Continue;
+}
+
+public void EventTankSpawn(Event event, const char[] name, bool dontBroadcast)
+{
+    int tank = GetClientOfUserId(event.GetInt("userid"));
+    if (tank <= 0) return;
+    g_TankTerminalUser[tank] = 0;
+    ForgetBossHit(tank);
+}
+
+int TankFinisherKind(Event event, int tank, int killerUserId)
+{
+    char weapon[48], classname[56];
+    event.GetString("weapon", weapon, sizeof(weapon));
+    if (StrContains(weapon, "weapon_") == 0) strcopy(classname, sizeof(classname), weapon);
+    else Format(classname, sizeof(classname), "weapon_%s", weapon);
+    L4D2WeaponId weaponId = L4D2_GetWeaponIdByWeaponName(classname);
+    int kind = BossWeaponKind(weaponId);
+    if (kind != 0) return kind;
+    if (weaponId != L4D2WeaponId_None) return 0;
+
+    // Some event variants report only damage flags or omit the weapon name.
+    int damageType = event.GetInt("type", event.GetInt("damagetype"));
+    if ((damageType & DMG_BULLET) != 0) return WEAPON_GUN;
+    if ((damageType & DMG_SLASH) != 0) return WEAPON_MELEE;
+    if (g_BossHitUser[tank] == killerUserId && g_BossHitTick[tank] == GetGameTickCount())
+        return g_BossHitKind[tank];
+    return 0;
+}
+
+public void EventTankDefeated(Event event, const char[] name, bool dontBroadcast)
+{
+    if (g_BossPool[BOSS_TANK].IntValue == 0 || g_ClearingInfected || !g_Enable.BoolValue
+        || !g_ConfigReady || g_ChapterClosing) return;
+    int tankUserId = event.GetInt("userid");
+    int tank = GetClientOfUserId(tankUserId);
+    if (tank <= 0 || !IsClientInGame(tank) || GetClientTeam(tank) != INFECTED_TEAM
+        || GetEntProp(tank, Prop_Send, "m_zombieClass") != TANK_CLASS) return;
+    if (g_TankTerminalUser[tank] == tankUserId) return;
+
+    int killerUserId = event.GetInt("attacker");
+    int killer = GetClientOfUserId(killerUserId);
+    if (!Human(killer) || GetClientTeam(killer) != 2) return;
+    int kind = TankFinisherKind(event, tank, killerUserId);
+    int allowed = g_BossWeapon[BOSS_TANK].IntValue;
+    if (g_Debug.BoolValue)
+        LogMessage("[TankDraw] event=%s tank=%d killer=%N finisher=%d weapon_mode=%d", name, tankUserId, killer, kind, allowed);
+    if (kind == 0) return;
+
+    // Record the first recognized finishing blow, even if the selected weapon filter rejects it.
+    g_TankTerminalUser[tank] = tankUserId;
+    ForgetBossHit(tank);
+    if ((allowed & kind) != 0) ScheduleBossDraw(BOSS_TANK, killerUserId);
+}
+
+public void EventWitchDeath(Event event, const char[] name, bool dontBroadcast)
+{
+    int victim = event.GetInt("witchid");
+    if (PropIndex(victim)) QueueBossDraw(BOSS_WITCH, victim, event.GetInt("userid"));
+}
+
+void QueueBossDraw(int boss, int victim, int killerUserId)
+{
+    int pool = g_BossPool[boss].IntValue;
+    if (pool == 0 || g_ClearingInfected || !g_Enable.BoolValue || !g_ConfigReady || g_ChapterClosing) return;
+    if (killerUserId <= 0 || g_BossHitUser[victim] != killerUserId || g_BossHitTick[victim] != GetGameTickCount()) return;
+    int kind = g_BossHitKind[victim];
+    ForgetBossHit(victim);
+    if ((g_BossWeapon[boss].IntValue & kind) == 0) return;
+    ScheduleBossDraw(boss, killerUserId);
+}
+
+void ScheduleBossDraw(int boss, int killerUserId)
+{
+    DataPack pack = new DataPack();
+    pack.WriteCell(boss);
+    pack.WriteCell(g_BossPool[boss].IntValue);
+    pack.WriteCell(killerUserId);
+    RequestFrame(DispatchBossDraw, pack);
+}
+
+public void DispatchBossDraw(DataPack pack)
+{
+    pack.Reset();
+    int boss = pack.ReadCell();
+    int pool = pack.ReadCell();
+    int killer = GetClientOfUserId(pack.ReadCell());
+    delete pack;
+    if (!g_Enable.BoolValue || !g_ConfigReady || g_ChapterClosing || g_BossPool[boss].IntValue != pool) return;
+
+    int target = g_BossTarget[boss].IntValue;
+    int users[MAXPLAYERS], count;
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        if (target == 1 && client != killer) continue;
+        if (Human(client) && Standing(client) && !IsClientInKickQueue(client)) users[count++] = GetClientUserId(client);
+    }
+    int draws = count;
+    if (target == 2 && draws > g_BossCount[boss].IntValue) draws = g_BossCount[boss].IntValue;
+    char reason[32];
+    strcopy(reason, sizeof(reason), boss == BOSS_TANK ? "击杀 Tank" : "击杀 Witch");
+    for (int i = 0; i < draws; i++)
+    {
+        int pick = target == 2 ? GetRandomInt(i, count - 1) : i;
+        int userid = users[pick];
+        users[pick] = users[i];
+        int client = GetClientOfUserId(userid);
+        if (!Human(client) || !Standing(client) || IsClientInKickQueue(client)) continue;
+        if (pool == 2) PriorityDraw(client, reason, true);
+        else FreeNormalDraw(client, reason);
+    }
+}
+
+
+static const char g_OldDrawCvars[][] = {
+    "draw_door_limit",
+    "draw_door_cooldown",
+    "draw_door_progress",
+    "draw_explosion_cooldown",
+    "draw_normal_grant_on_priority",
+    "draw_normal_grant_on_chapter",
+    "draw_normal_cooldown",
+    "draw_test_cooldown",
+    "draw_debug",
+    "draw_priority_random_count",
+    "draw_priority_freeze_duration",
+    "draw_priority_freeze_bomb_countdown",
+    "draw_priority_time_bomb_countdown",
+    "draw_priority_time_bomb_damage",
+    "draw_priority_time_bomb_edge_percent",
+    "draw_jerk_countdown",
+    "draw_jerk_damage",
+    "draw_jerk_radius",
+    "draw_jerk_kill_infected",
+    "draw_jerk_bile_enable",
+    "draw_jerk_bile_infected",
+    "draw_jerk_stagger_survivors",
+    "draw_jerk_stagger_infected",
+    "draw_jerk_bile_radius",
+    "draw_jerk_test_cooldown",
+    "draw_priority_all_temp_health",
+    "draw_priority_all_normal_credits",
+    "draw_priority_temp_health_black_white",
+    "draw_normal_freeze_duration",
+    "draw_priority_drug_duration",
+    "draw_priority_moon_gravity",
+    "draw_priority_moon_duration",
+    "draw_priority_heavy_gravity",
+    "draw_priority_heal_min",
+    "draw_priority_heal_max",
+    "draw_priority_hurt_min",
+    "draw_priority_hurt_max",
+    "draw_special_spawn_interval",
+    "draw_tank_kill_target",
+    "draw_witch_kill_target",
+    "draw_tank_kill_weapon",
+    "draw_witch_kill_weapon",
+    "draw_tank_kill_count",
+    "draw_witch_kill_count",
+    "draw_trigger_gascan",
+    "draw_trigger_fuelbarrel",
+    "draw_trigger_propane",
+    "draw_trigger_oxygen",
+    "draw_trigger_barricade",
+    "draw_trigger_gaspump",
+    "draw_trigger_fireworks",
+    "draw_trigger_oildrum"
+};
+static const char g_NewDrawCvars[][] = {
+    "draw_door_trigger_threshold",
+    "draw_door_cooldown_seconds",
+    "draw_door_progress_hint_enable",
+    "draw_explosion_cooldown_seconds",
+    "draw_normal_credits_per_priority_draw",
+    "draw_normal_chapter_credits",
+    "draw_normal_cooldown_seconds",
+    "draw_test_cooldown_seconds",
+    "draw_debug_enable",
+    "draw_priority_random_member_count",
+    "draw_priority_freeze_bomb_duration_seconds",
+    "draw_priority_freeze_bomb_countdown_seconds",
+    "draw_priority_time_bomb_countdown_seconds",
+    "draw_priority_time_bomb_center_damage_percent",
+    "draw_priority_time_bomb_edge_damage_percent",
+    "draw_jerk_countdown_seconds",
+    "draw_jerk_self_damage_hp",
+    "draw_jerk_infected_damage_radius",
+    "draw_jerk_infected_damage_enable",
+    "draw_jerk_bile_survivors_enable",
+    "draw_jerk_bile_infected_enable",
+    "draw_jerk_stagger_survivors_enable",
+    "draw_jerk_stagger_infected_enable",
+    "draw_jerk_bile_stagger_radius",
+    "draw_jerk_test_cooldown_seconds",
+    "draw_priority_all_temp_health_total_hp",
+    "draw_priority_bonus_normal_credits",
+    "draw_priority_all_temp_health_black_white_enable",
+    "draw_normal_freeze_duration_seconds",
+    "draw_priority_drug_duration_seconds",
+    "draw_gravity_low_multiplier",
+    "draw_gravity_low_duration_seconds",
+    "draw_gravity_high_multiplier",
+    "draw_priority_heal_min_hp",
+    "draw_priority_heal_max_hp",
+    "draw_priority_hurt_min_hp",
+    "draw_priority_hurt_max_hp",
+    "draw_special_spawn_interval_seconds",
+    "draw_tank_kill_recipient_mode",
+    "draw_witch_kill_recipient_mode",
+    "draw_tank_kill_weapon_mode",
+    "draw_witch_kill_weapon_mode",
+    "draw_tank_kill_random_count",
+    "draw_witch_kill_random_count",
+    "draw_explosion_gascan_enable",
+    "draw_explosion_fuelbarrel_enable",
+    "draw_explosion_propane_enable",
+    "draw_explosion_oxygen_enable",
+    "draw_explosion_barricade_enable",
+    "draw_explosion_gaspump_enable",
+    "draw_explosion_fireworks_enable",
+    "draw_explosion_oildrum_enable"
+};
+// Migrate direct Cvar assignments in an existing settings CFG before AutoExecConfig.
+void CleanDrawCfgLine(char[] line)
+{
+    if ((line[0] & 0xff) == 0xef && (line[1] & 0xff) == 0xbb && (line[2] & 0xff) == 0xbf)
+    {
+        int position;
+        do { line[position] = line[position + 3]; } while (line[position++]);
+    }
+    TrimString(line);
+}
+
+bool MigrateDrawSettings(const char[] path)
+{
+    if (!FileExists(path)) return true;
+    File file = OpenFile(path, "r");
+    if (file == null) return false;
+    StringMap active = new StringMap(), renames = new StringMap();
+    ArrayList lines = new ArrayList(ByteCountToCells(2048));
+    for (int index = 0; index < sizeof(g_OldDrawCvars); index++)
+        renames.SetValue(g_OldDrawCvars[index], index);
+
+    char line[2048], key[128];
+    bool needsMigration, valid = true;
+    while (file.ReadLine(line, sizeof(line)))
+    {
+        int length = strlen(line);
+        if (length == sizeof(line) - 1 && line[length - 1] != '\n')
+        {
+            valid = false; // Preserve the original rather than rewrite a truncated line.
+            break;
+        }
+        while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r'))
+            line[--length] = 0;
+        lines.PushString(line);
+        CleanDrawCfgLine(line);
+        if (!line[0] || StrContains(line, "//") == 0) continue;
+        BreakString(line, key, sizeof(key));
+        ToLowerDrawKey(key);
+        active.SetValue(key, 1);
+        int index;
+        if (renames.GetValue(key, index) || StrEqual(key, "draw_hud_seconds")) needsMigration = true;
+    }
+    if (!file.EndOfFile()) valid = false;
+    delete file;
+    if (valid && needsMigration) valid = WriteMigratedDrawSettings(path, lines, active, renames);
+    delete lines;
+    delete active;
+    delete renames;
+    return valid;
+}
+
+void ToLowerDrawKey(char[] key)
+{
+    for (int i = 0; key[i] != 0; i++) key[i] = CharToLower(key[i]);
+}
+
+bool WriteMigratedDrawSettings(const char[] path, ArrayList lines, StringMap active, StringMap renames)
+{
+    char backup[PLATFORM_MAX_PATH], temporary[PLATFORM_MAX_PATH];
+    Format(backup, sizeof(backup), "%s.pre-0.9.3.bak", path);
+    for (int suffix = 1; FileExists(backup); suffix++)
+        Format(backup, sizeof(backup), "%s.pre-0.9.3.%d.bak", path, suffix);
+    Format(temporary, sizeof(temporary), "%s.migrate.tmp", backup);
+    File file = OpenFile(temporary, "w");
+    if (file == null) return false;
+    char original[2048], line[2048], key[128];
+    bool written = true;
+    for (int i = 0; i < lines.Length && written; i++)
+    {
+        lines.GetString(i, original, sizeof(original));
+        strcopy(line, sizeof(line), original);
+        CleanDrawCfgLine(line);
+        if (!line[0] || StrContains(line, "//") == 0)
+        {
+            written = file.WriteLine("%s", original);
+            continue;
+        }
+        int offset = BreakString(line, key, sizeof(key));
+        ToLowerDrawKey(key);
+        if (StrEqual(key, "draw_hud_seconds")) continue;
+        int index, ignored;
+        if (renames.GetValue(key, index))
+        {
+            if (offset >= 0 && !active.GetValue(g_NewDrawCvars[index], ignored))
+                written = file.WriteLine("%s %s", g_NewDrawCvars[index], line[offset]);
+            continue;
+        }
+        written = file.WriteLine("%s", original);
+    }
+    if (!file.Flush()) written = false;
+    delete file;
+    if (!written || !RenameFile(backup, path))
+    {
+        DeleteFile(temporary);
+        return false;
+    }
+    if (!RenameFile(path, temporary))
+    {
+        if (!RenameFile(path, backup)) LogError("[Dual Draw] Restore the original settings from %s", backup);
+        DeleteFile(temporary);
+        return false;
+    }
+    LogMessage("[Dual Draw] Updated settings names. Original CFG saved at %s", backup);
+    return true;
+}
+
+// Admin-only prize selection and in-memory weight tools.
+enum DrawAdminMode
+{
+    Admin_NormalPrize,
+    Admin_PriorityPrize,
+    Admin_NormalZero,
+    Admin_PriorityZero,
+    Admin_ReloadWeights
+};
+
+public Action CmdDrawAdmin(int client, int args)
+{
+    if (!Human(client))
+    {
+        ReplyToCommand(client, "[抽奖] 请在游戏内使用此菜单。");
+        return Plugin_Handled;
+    }
+    DisplayDrawAdmin(client);
+    return Plugin_Handled;
+}
+
+void DisplayDrawAdmin(int client)
+{
+    if (!Human(client) || IsClientInKickQueue(client) || !CheckCommandAccess(client, "sm_drawadm", ADMFLAG_GENERIC)) return;
+    Menu menu = new Menu(DrawAdminMenu);
+    menu.SetTitle("抽奖管理");
+    menu.AddItem("0", "普通奖池");
+    menu.AddItem("1", "优先奖池");
+    menu.AddItem("2", "普通权重");
+    menu.AddItem("3", "优先权重");
+    menu.AddItem("4", "读取默认cfg权重");
+    menu.Display(client, MENU_TIME_FOREVER);
+}
+
+public int DrawAdminMenu(Menu menu, MenuAction action, int client, int selection)
+{
+    if (action == MenuAction_End)
+    {
+        delete menu;
+        return 0;
+    }
+    if (action != MenuAction_Select || !Human(client) || !CheckCommandAccess(client, "sm_drawadm", ADMFLAG_GENERIC)) return 0;
+    char item[8];
+    menu.GetItem(selection, item, sizeof(item));
+    DrawAdminMode mode = view_as<DrawAdminMode>(StringToInt(item));
+    if (mode == Admin_ReloadWeights)
+    {
+        if (ReloadDrawWeights())
+            PrintToChat(client, "[抽奖] 已从服务器的两份奖池 CFG 重新读取权重。");
+        else
+            PrintToChat(client, "[抽奖] CFG 权重读取失败，当前权重已保留。请查看服务器日志。");
+        DisplayDrawAdmin(client);
+    }
+    else DisplayAdminPrizes(client, mode);
+    return 0;
+}
+
+void DisplayAdminPrizes(int client, DrawAdminMode mode, int position = 0)
+{
+    if (!Human(client) || IsClientInKickQueue(client) || !CheckCommandAccess(client, "sm_drawadm", ADMFLAG_GENERIC)) return;
+    bool priority = mode == Admin_PriorityPrize || mode == Admin_PriorityZero;
+    bool zero = mode == Admin_NormalZero || mode == Admin_PriorityZero;
+    Menu menu = new Menu(DrawAdminPrizeMenu);
+    menu.SetTitle("%s奖池%s", priority ? "优先" : "普通", zero ? " · 选择权重归零" : " · 直接选择");
+    int count = priority ? P_COUNT : N_COUNT;
+    char item[20], name[96], label[128];
+    for (int prize = 0; prize < count; prize++)
+    {
+        Format(item, sizeof(item), "%d:%d", mode, prize);
+        if (priority) strcopy(name, sizeof(name), g_PNames[prize]);
+        else strcopy(name, sizeof(name), g_NNames[prize]);
+        if (zero)
+        {
+            ConVar weight = priority ? g_PWeight[prize] : g_NWeight[prize];
+            Format(label, sizeof(label), "%s%02d %s [权重 %d]", priority ? "P" : "N", prize + 1, name, weight.IntValue);
+        }
+        else Format(label, sizeof(label), "%s%02d %s", priority ? "P" : "N", prize + 1, name);
+        menu.AddItem(item, label);
+    }
+    menu.ExitBackButton = true;
+    menu.DisplayAt(client, position, MENU_TIME_FOREVER);
+}
+
+public int DrawAdminPrizeMenu(Menu menu, MenuAction action, int client, int selection)
+{
+    if (action == MenuAction_End)
+    {
+        delete menu;
+        return 0;
+    }
+    if (action == MenuAction_Cancel && selection == MenuCancel_ExitBack)
+    {
+        DisplayDrawAdmin(client);
+        return 0;
+    }
+    if (action != MenuAction_Select || !Human(client) || !CheckCommandAccess(client, "sm_drawadm", ADMFLAG_GENERIC)) return 0;
+    char item[20], fields[2][8];
+    menu.GetItem(selection, item, sizeof(item));
+    if (ExplodeString(item, ":", fields, sizeof(fields), sizeof(fields[])) != 2) return 0;
+    DrawAdminMode mode = view_as<DrawAdminMode>(StringToInt(fields[0]));
+    bool priority = mode == Admin_PriorityPrize || mode == Admin_PriorityZero;
+    int prize = StringToInt(fields[1]);
+    if (mode < Admin_NormalPrize || mode > Admin_PriorityZero || prize < 0 || prize >= (priority ? P_COUNT : N_COUNT)) return 0;
+
+    if (mode == Admin_NormalZero || mode == Admin_PriorityZero)
+    {
+        ConVar weight = priority ? g_PWeight[prize] : g_NWeight[prize];
+        weight.IntValue = 0;
+        PrintToChat(client, "[抽奖] %s%02d 的运行权重已归零。", priority ? "P" : "N", prize + 1);
+    }
+    else if (!g_Enable.BoolValue || !g_ConfigReady || g_ChapterClosing || !Standing(client) || IsClientInKickQueue(client))
+        PrintToChat(client, "[抽奖] 请在章节进行中，以站立且存活的生还者身份领取奖项。");
+    else if (priority)
+        AwardPriorityPrize(client, prize, "管理员直接选择");
+    else if (ApplyNormal(client, prize))
+        PrintToChatAll("[普通抽奖] %N 直接选择了 N%02d %s。", client, prize + 1, g_NNames[prize]);
+    else
+        PrintToChat(client, "[抽奖] 该普通奖项执行失败。");
+
+    DisplayAdminPrizes(client, mode, GetMenuSelectionPosition());
+    return 0;
+}
+
+bool ReloadDrawWeights()
+{
+    int normal[N_COUNT], priority[P_COUNT];
+    if (!ReadDrawWeightFile("cfg/sourcemod/draw_normal.cfg", false, normal)
+        || !ReadDrawWeightFile("cfg/sourcemod/draw_priority.cfg", true, priority)) return false;
+    for (int i = 0; i < N_COUNT; i++) g_NWeight[i].IntValue = normal[i];
+    for (int i = 0; i < P_COUNT; i++) g_PWeight[i].IntValue = priority[i];
+    return true;
+}
+
+bool ReadDrawWeightFile(const char[] path, bool priority, int[] weights)
+{
+    File file = OpenFile(path, "r");
+    if (file == null)
+    {
+        LogError("[Draw Admin] Cannot open %s", path);
+        return false;
+    }
+    int count = priority ? P_COUNT : N_COUNT;
+    StringMap indices = new StringMap();
+    char key[128], value[64], line[2048];
+    for (int i = 0; i < count; i++)
+    {
+        ConVar weight = priority ? g_PWeight[i] : g_NWeight[i];
+        weight.GetName(key, sizeof(key));
+        indices.SetValue(key, i);
+        weight.GetDefault(value, sizeof(value));
+        weights[i] = StringToInt(value);
+    }
+    bool valid = true;
+    int lineNumber;
+    while (file.ReadLine(line, sizeof(line)))
+    {
+        lineNumber++;
+        int length = strlen(line);
+        if (length == sizeof(line) - 1 && line[length - 1] != '\n')
+        {
+            valid = false;
+            break;
+        }
+        CleanDrawCfgLine(line);
+        if (!line[0] || StrContains(line, "//") == 0) continue;
+        key[0] = 0;
+        int offset = BreakString(line, key, sizeof(key));
+        ToLowerDrawKey(key);
+        int prize;
+        if (!indices.GetValue(key, prize)) continue;
+        value[0] = 0;
+        if (offset >= 0) BreakString(line[offset], value, sizeof(value));
+        int weight;
+        if (!value[0] || StringToIntEx(value, weight) != strlen(value) || weight < 0 || weight > 1000000)
+        {
+            LogError("[Draw Admin] Invalid weight in %s at line %d", path, lineNumber);
+            valid = false;
+            break;
+        }
+        weights[prize] = weight;
+    }
+    if (valid && !file.EndOfFile()) valid = false;
+    delete file;
+    delete indices;
+    return valid;
+}

@@ -1,4 +1,7 @@
 /*
+ *	V2.4.11
+ *	配置文件移至 cfg/sourcemod/l4d2_admins_simple.cfg。
+ *
  *	V2.4.8
  *
  *	1:增加SteamId获取失败的玩家列表.
@@ -9,13 +12,14 @@
 #pragma newdecls required
 #include <sourcemod>
 
-#define PLUGIN_VERSION	"2.4.10"	//版本号.
+#define PLUGIN_VERSION	"2.4.11"	//版本号.
+#define CONFIG_PATH	"cfg/sourcemod/l4d2_admins_simple.cfg"
 #define DefaultPassword	"12345678"	//默认密码.
 #define DefaultSteamId	"STEAM_1:1:00000000"	//默认SteamId.
 
 int g_iBlockCmdsCount;
 
-char sKvPath[PLATFORM_MAX_PATH], g_sData[4][128], g_sBlockCmds[32][64], g_sSteamId[512], g_sInfo[128], g_sPassword[64], g_sAuthority[32] = "99:z";//添加管理员时的权限.
+char g_sData[4][128], g_sBlockCmds[32][64], g_sSteamId[512], g_sInfo[128], g_sPassword[64], g_sAuthority[32] = "99:z";//添加管理员时的权限.
 
 ArrayList LineArray, SiteArray, ListArray, FailArray;
 
@@ -24,13 +28,12 @@ public Plugin myinfo =
 	name        = "admins_simple",
 	author      = "豆瓣酱な",
 	description = "添加或删除admins_simple.ini文件里的SteamId.",
-	version     = "PLUGIN_VERSION",
+	version     = PLUGIN_VERSION,
 	url         = "N/A"
 };
 
 public void OnPluginStart()
 {
-	BuildPath(Path_SM, sKvPath, sizeof(sKvPath), "configs/l4d2_admins_simple.cfg");
 	IsReadFileValues();
 
 	RegConsoleCmd("sm_root", Command_AdminMenu, "打开添加或删除管理员菜单.");
@@ -48,63 +51,30 @@ public void OnConfigsExecuted()
 void IsReadFileValues()
 {
 	KeyValues kv = new KeyValues("Values");
-	if (!FileExists(sKvPath))
+	if (FileExists(CONFIG_PATH) && !kv.ImportFromFile(CONFIG_PATH))
 	{
-		File file = OpenFile(sKvPath, "w");
-		if (!file)
-			LogError("无法读取文件: \"%s\"", sKvPath);
-		// 写入内容.
-		kv.SetString("Password", GetRandomPassword());
-		kv.SetString("SteamId", DefaultSteamId);
-		// 返回上一页.
-		kv.Rewind();
-		// 把内容写入文件.
-		kv.ExportToFile(sKvPath);
-		delete file;
+		delete kv;
+		SetFailState("无法读取配置文件: %s", CONFIG_PATH);
+		return;
 	}
-	else if (kv.ImportFromFile(sKvPath)) //文件存在就导入kv数据,false=文件存在但是读取失败.
-	{
-		// 获取Kv文本内信息写入变量中.
-		kv.GetString("Password", g_sPassword, sizeof(g_sPassword), DefaultPassword);
-		kv.GetString("SteamId", g_sSteamId, sizeof(g_sSteamId), DefaultSteamId);
 
-		if((g_sSteamId[0] == '\0' || (strcmp(g_sSteamId, DefaultSteamId, false) == 0) && strcmp(g_sPassword, DefaultPassword, false) == 0))//没有指定或是默认SteamId并且是默认密码则删除文件,然后重新创建文件并写入随机密码.
+	kv.GetString("Password", g_sPassword, sizeof(g_sPassword), DefaultPassword);
+	kv.GetString("SteamId", g_sSteamId, sizeof(g_sSteamId), DefaultSteamId);
+	if (g_sSteamId[0] == '\0' || (StrEqual(g_sSteamId, DefaultSteamId, false) && StrEqual(g_sPassword, DefaultPassword, false)))
+	{
+		strcopy(g_sSteamId, sizeof(g_sSteamId), DefaultSteamId);
+		strcopy(g_sPassword, sizeof(g_sPassword), GetRandomPassword());
+		kv.SetString("Password", g_sPassword);
+		kv.SetString("SteamId", g_sSteamId);
+		if (!kv.ExportToFile(CONFIG_PATH))
 		{
-			DataPack hPack = new DataPack();
-			hPack.WriteString(GetRandomPassword());//写入随机密码.
-			hPack.WriteString(DefaultSteamId);//写入默认SteamId.
-			RequestFrame(IsWriteData, hPack);
-			
+			delete kv;
+			SetFailState("无法写入配置文件: %s", CONFIG_PATH);
+			return;
 		}
-		else
-			GetReadFileValues();//拆分字符串.
 	}
 	delete kv;
-}
-
-void IsWriteData(DataPack hPack)
-{
-	hPack.Reset();
-	char sData[2][32];
-	for (int i = 0; i < sizeof(sData); i++)
-		hPack.ReadString(sData[i], sizeof(sData[]));
-	KeyValues kv = new KeyValues("Values");
-	if (FileExists(sKvPath))
-	{
-		File file = OpenFile(sKvPath, "w");
-		if (!file)
-			LogError("无法读取文件: \"%s\"", sKvPath);
-		// 写入内容.
-		kv.SetString("Password", sData[0]);
-		kv.SetString("SteamId", sData[1]);
-		// 返回上一页.
-		kv.Rewind();
-		// 把内容写入文件.
-		kv.ExportToFile(sKvPath);
-		delete file;
-		strcopy(g_sPassword, sizeof(g_sPassword), sData[0]);//把新密码写入密码字符串.
-	}
-	delete hPack;
+	GetReadFileValues();
 }
 
 char[] GetRandomPassword()
@@ -159,7 +129,7 @@ void Command_AdminList(int client, int args)
 			case 0:
 			{
 				PrintToChat(client, "\x04[提示]\x05指令用法:sm_root空格+密码(或者指定SteamId的玩家使用该指令).");
-				PrintToChat(client, "\x04[提示]\x05文件路径:*/addons/sourcemod/configs/l4d2_admins_simple.cfg");
+				PrintToChat(client, "\x04[提示]\x05文件路径:left4dead2/%s", CONFIG_PATH);
 			}
 			case 1:
 			{
