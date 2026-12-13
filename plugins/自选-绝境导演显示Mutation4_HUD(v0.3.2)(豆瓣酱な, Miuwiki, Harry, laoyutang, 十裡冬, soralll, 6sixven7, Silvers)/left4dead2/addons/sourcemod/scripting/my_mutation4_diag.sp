@@ -128,7 +128,7 @@ public void OnPluginStart()
     g_HudEnable.AddChangeHook(OnHudSettingsChanged);
     g_HudInterval.AddChangeHook(OnHudSettingsChanged);
     g_HudSlotsCvar.AddChangeHook(OnHudSettingsChanged);
-    RegConsoleCmd("sm_dhud", CommandToggleHud, "Toggle the entire shared director HUD for all players.");
+    RegAdminCmd("sm_dhud", CommandToggleHud, ADMFLAG_GENERIC, "Toggle the entire shared director HUD for all players.");
     RegAdminCmd("sm_m4hud_status", CommandHudStatus, ADMFLAG_GENERIC, "Show shared HUD slot state.");
     AutoExecConfig(true, "my_mutation4_diag");
     if (g_Late)
@@ -1355,7 +1355,7 @@ public Action CommandHudStatus(int client, int args)
 }
 
 // EMS scripted HUD is shared by the whole server, as in lyt_ems_hud.
-// This command intentionally has no admin requirement.
+// Use the same admin access as sm_m4hud_status.
 public Action CommandToggleHud(int client, int args)
 {
     g_HudEnable.SetBool(!g_HudEnable.BoolValue);
