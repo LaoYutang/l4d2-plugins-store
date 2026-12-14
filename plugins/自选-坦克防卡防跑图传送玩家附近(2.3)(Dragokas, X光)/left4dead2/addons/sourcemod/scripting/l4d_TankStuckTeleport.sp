@@ -158,7 +158,7 @@ public void OnPluginStart() {
 
 	HookEntityOutput("trigger_finale", "FinaleStart", OnFinaleStart);
 
-	//AutoExecConfig(true, "l4d_tank_antistuck");
+	AutoExecConfig(true, "l4d_tank_antistuck");
 }
 
 bool CheckTankIntellect(int tank) {
