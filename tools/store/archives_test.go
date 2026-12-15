@@ -1,0 +1,125 @@
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/binary"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+)
+
+func TestPackageReproducible(t *testing.T) {
+	files := []packageFile{
+		{"README.md", []byte("说明")},
+		{"LICENSE", []byte("license")},
+		{smRoot + "scripting/example.sp", []byte("source fixture")},
+		{"left4dead2/scripts/vscripts/入口.nut", []byte("script fixture")},
+	}
+	build := func() []byte {
+		dest := filepath.Join(t.TempDir(), "plugin.zip")
+		if err := writePackage(dest, "普通插件", files); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	first := build()
+	slices.Reverse(files)
+	if !bytes.Equal(first, build()) {
+		t.Fatal("different ZIP for same files")
+	}
+	r, err := zip.NewReader(bytes.NewReader(first), int64(len(first)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		data, err := fs.ReadFile(r, f.Path)
+		if err != nil || !bytes.Equal(data, f.Data) {
+			t.Errorf("incorrect ZIP entry %q: %v", f.Path, err)
+		}
+	}
+}
+
+func TestPackagePaths(t *testing.T) {
+	for _, bad := range []string{
+		"../other", "/tmp/file", "left4dead2/../../file", "left4dead2/./file", "left4dead2//file",
+		"left4dead2/..\\file", "left4dead2/cfg:stream", "left4dead2/nul.txt", "left4dead2/end. ",
+		"left4dead2/left4dead2/file", "left4dead2/file\x00", "left4dead2/AGENTS.md", "AGENTS.md",
+		"left4dead2/CFG/EXAMPLE", "left4dead2/cfg", "left4dead2/cfg/example/child", "other/file",
+	} {
+		if validatePackage("plugin", []packageFile{{Path: "left4dead2/cfg/example"}, {Path: bad}}) == nil {
+			t.Errorf("accepted unsafe path %q", bad)
+		}
+	}
+	if validatePackage("plugin", []packageFile{{Path: "README.md"}}) == nil {
+		t.Fatal("missing runtime files")
+	}
+}
+
+func rogueFixture() []packageFile {
+	smx := make([]byte, 24)
+	copy(smx, "FFPS")
+	binary.LittleEndian.PutUint32(smx[7:], uint32(len(smx)))
+	return []packageFile{
+		{"README.md", []byte("说明")},
+		{smRoot + "gamedata/rogue_next.respawn.txt", []byte("fixture")},
+		{smRoot + "gamedata/rogue_next.shotguns.txt", []byte("fixture")},
+		{smRoot + "plugins/rogue_next.smx", smx},
+		{"left4dead2/cfg/sourcemod/rogue_next.cfg", []byte("fixture")},
+	}
+}
+
+func TestRoguePackage(t *testing.T) {
+	files := rogueFixture()
+	dest := filepath.Join(t.TempDir(), "rogue.zip")
+	if err := writePackage(dest, "Rogue-next", files); err != nil {
+		t.Fatal(err)
+	}
+	r, err := zip.OpenReader(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	var got []string
+	for _, f := range r.File {
+		got = append(got, f.Name)
+	}
+	if !slices.Equal(got, roguePackages[0]) {
+		t.Fatalf("unexpected Rogue entries %v", got)
+	}
+	if validatePackage("Rogue-next", files[:4]) == nil {
+		t.Fatal("missing required configuration")
+	}
+	legacy := []packageFile{files[0], {smRoot + "plugins/rogue_buff.smx", files[3].Data}}
+	if validatePackage("旧版肉鸽", legacy) != nil || validatePackage("Rogue-next", legacy) == nil {
+		t.Fatal("incorrect legacy vs. Rogue-next package match")
+	}
+	for _, extra := range []string{"extra.sp", "extra.INC", "scripting/text.txt", "nested.zip", "test.md", "other.smx"} {
+		if validatePackage("renamed", append(files, packageFile{Path: smRoot + extra})) == nil {
+			t.Errorf("accepted %q under renamed Rogue plugin", extra)
+		}
+	}
+	if validatePackage("ordinary", []packageFile{{Path: smRoot + "scripting/Rogue_Next.sp"}}) == nil {
+		t.Fatal("accepted Rogue source in ordinary plugin")
+	}
+	nested, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, disguised := range [][]byte{nested, append([]byte("preamble"), nested...), []byte("~~~sourcepawn"), {0x1f, 0x8b, 0}} {
+		files[0].Data = disguised
+		bad := filepath.Join(t.TempDir(), "bad.zip")
+		if writePackage(bad, "renamed", files) == nil {
+			t.Error("did not reject disguised content")
+		}
+		if _, err := os.Stat(bad); !os.IsNotExist(err) {
+			t.Error("unsafe data reached ZIP")
+		}
+	}
+}
