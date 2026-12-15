@@ -24,7 +24,7 @@
 
 #pragma newdecls required
 
-#define GAMEDATA "l4d2_M60_GrenadeLauncher_patches"
+#define GAMEDATA "l4d2_GrenadeLauncher_AmmoPile_patch"
 #define PLUGIN_VERSION	"1.0"
 
 
