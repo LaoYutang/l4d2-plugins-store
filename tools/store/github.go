@@ -10,13 +10,16 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
 
 const api = "https://api.github.com/repos/" + repository
 const uploads = "https://uploads.github.com/repos/" + repository + "/releases/"
+const releasePages = "https://github.com/" + repository + "/releases/"
 
+var draftSegment = regexp.MustCompile(`^untagged-[0-9a-f]+$`)
 var errNotFound = errors.New("GitHub resource not found")
 var errAssetName = errors.New("GitHub rejected the asset name")
 
@@ -39,9 +42,30 @@ type release struct {
 	Draft, Prerelease bool
 	PublishedAt       time.Time `json:"published_at"`
 	UploadURL         string    `json:"upload_url"`
+	HTMLURL           string    `json:"html_url"`
+	Assets            []asset   `json:"assets"`
 }
 
-func (a asset) matches(file artifact, tag string) bool {
+// GitHub 草稿的附件链接可能使用临时段。只接受该草稿页面给出的段，
+// 写入清单时仅替换标签，保留 GitHub 实际保存的文件名及其转义。
+func (a asset) publicURL(r release) string {
+	const prefix = releasePages + "download/"
+	path, ok := strings.CutPrefix(a.DownloadURL, prefix)
+	tag, escaped, found := strings.Cut(path, "/")
+	if !ok || !found || escaped == "" || strings.ContainsAny(escaped, "/?#") {
+		return ""
+	}
+	if tag != r.Tag && !(r.Draft && draftSegment.MatchString(tag) && r.HTMLURL == releasePages+"tag/"+tag) {
+		return ""
+	}
+	name, err := url.PathUnescape(escaped)
+	if err != nil || name != a.Name || strings.Contains(name, "/") || invalidComponent.MatchString(name) {
+		return ""
+	}
+	return prefix + r.Tag + "/" + escaped
+}
+
+func (a asset) matches(file artifact, r release) bool {
 	if a.State != "uploaded" || a.Size != file.Size || a.Digest != "sha256:"+file.SHA256 {
 		return false
 	}
@@ -49,13 +73,10 @@ func (a asset) matches(file artifact, tag string) bool {
 		if a.Name != catalogName || a.Label != "" {
 			return false
 		}
-	} else if a.Label != file.Name || !strings.HasSuffix(a.Name, ".zip") || invalidComponent.MatchString(a.Name) || strings.Contains(a.Name, "/") {
+	} else if a.Label != file.Name || !strings.HasSuffix(a.Name, ".zip") {
 		return false
 	}
-	u, err := url.Parse(a.DownloadURL)
-	return err == nil && u.Scheme == "https" && u.Host == "github.com" && u.User == nil &&
-		u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" &&
-		u.Path == "/"+repository+"/releases/download/"+tag+"/"+a.Name
+	return a.publicURL(r) != ""
 }
 
 // 422 也可能是限流或其他参数错误，只处理 GitHub 明确指向附件名的拒绝。
@@ -248,8 +269,13 @@ func (g github) publish(b *build, before string) error {
 	if err := g.request("PATCH", endpoint, map[string]any{"body": notes, "draft": false, "prerelease": false, "make_latest": "true"}, &published); err != nil {
 		return err
 	}
-	if published.Tag != tag || published.Draft || published.Prerelease {
+	if published.ID != draft.ID || published.Tag != tag || published.Draft || published.Prerelease {
 		return fmt.Errorf("unexpected publication response for %s", tag)
+	}
+	for _, a := range published.Assets {
+		if a.publicURL(published) == "" {
+			return fmt.Errorf("unexpected published asset URL for %s", a.Name)
+		}
 	}
 	fmt.Println("Published", tag)
 	return nil
@@ -292,7 +318,7 @@ func (g github) stage(b *build, draft release, upload string) error {
 	for _, p := range b.Plugins {
 		file := p.zip()
 		if a, ok := byLabel[file.Name]; ok {
-			if !a.matches(file, draft.Tag) {
+			if !a.matches(file, draft) {
 				return fmt.Errorf("draft asset mismatch: %s", file.Name)
 			}
 			reused++
@@ -312,15 +338,16 @@ func (g github) stage(b *build, draft release, upload string) error {
 			if err != nil {
 				return err
 			}
-			if _, duplicate := existing[a.Name]; duplicate || !a.matches(file, draft.Tag) {
+			if _, duplicate := existing[a.Name]; duplicate || !a.matches(file, draft) {
 				return fmt.Errorf("upload failed verification: %s", file.Name)
 			}
 			existing[a.Name] = a
 		}
-		b.Plugins[i].DownloadURL = &a.DownloadURL
+		link := a.publicURL(draft)
+		b.Plugins[i].DownloadURL = &link
 	}
 
-	// 只有所有 ZIP 都取得真实下载链接后才能生成和上传正式清单。
+	// 所有 ZIP 都已确认保存名称和正式链接，才能生成和上传清单。
 	file, err := b.writeCatalog()
 	if err != nil {
 		return err
@@ -333,7 +360,7 @@ func (g github) stage(b *build, draft release, upload string) error {
 		}
 		existing[catalogName] = saved
 	}
-	if !saved.matches(file, draft.Tag) {
+	if !saved.matches(file, draft) {
 		return fmt.Errorf("catalog failed verification")
 	}
 	fmt.Printf("Staged %d ZIPs (%d reused) and %s in %s.\n", len(b.Plugins), reused, catalogName, time.Since(start).Round(time.Millisecond))
@@ -347,7 +374,10 @@ func (g github) stage(b *build, draft release, upload string) error {
 		return fmt.Errorf("unexpected draft asset count")
 	}
 	for name, want := range existing {
-		if verified[name] != want {
+		got := verified[name]
+		got.DownloadURL = got.publicURL(draft)
+		want.DownloadURL = want.publicURL(draft)
+		if got.DownloadURL == "" || got != want {
 			return fmt.Errorf("draft failed verification: %s", name)
 		}
 	}
