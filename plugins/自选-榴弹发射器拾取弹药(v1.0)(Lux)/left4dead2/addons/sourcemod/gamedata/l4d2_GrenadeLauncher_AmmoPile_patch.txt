@@ -1,0 +1,31 @@
+"Games"
+{
+	"left4dead2"
+	{
+		"Addresses"
+		{
+			"CWeaponAmmoSpawn::Use"
+			{
+				"signature"	"CWeaponAmmoSpawn::Use"
+			}
+		}
+		"Offsets"
+		{
+			"CWeaponAmmoSpawn::Use_NadeLauncher_Patch"
+			{
+				"linux"		"81"	//0x15
+				"windows"	"75"	//0x15
+			}
+		}
+		"Signatures"
+		{
+			"CWeaponAmmoSpawn::Use"
+			{
+				"library"		"server"
+				"linux"			"@_ZN16CWeaponAmmoSpawn3UseEP11CBaseEntityS1_8USE_TYPEf"
+				"windows"		"\x55\x8B\xEC\x51\x53\x8B\x5D\x08\x85\xDB"
+								/* 55 8B EC 51 53 8B 5D 08 85 DB */
+			}
+		}
+	}
+}
