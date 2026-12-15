@@ -17,14 +17,8 @@ func releaseNotes(count int, current string, previous *release, before string) (
 		fmt.Fprintf(&notes, "首次发布当前全部 %d 项。\n\n", count)
 	} else {
 		fmt.Fprintf(&notes, "当前共 %d 项。以下是自上次发布以来的插件提交。\n\n", count)
-		resolved, err := git("rev-parse", "--verify", "--quiet", "refs/tags/"+previous.Tag+"^{commit}")
-		if err != nil {
-			return "", fmt.Errorf("cannot resolve previous release tag %s: %w", previous.Tag, err)
-		}
-		base = strings.TrimSpace(string(resolved))
-		if previous.Tag != tagPrefix+base {
-			return "", fmt.Errorf("unexpected target for previous tag %s", previous.Tag)
-		}
+		// 前序标签已通过 GitHub 的实际 ref 和发布目标双重核对。
+		base = previous.Target
 	}
 	if !fullSHA.MatchString(base) || base == strings.Repeat("0", 40) {
 		return notes.String() + "没有有效的推送起点，未追溯仓库旧记录。", nil

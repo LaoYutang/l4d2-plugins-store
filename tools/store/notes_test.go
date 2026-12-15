@@ -34,9 +34,9 @@ func TestReleaseSelection(t *testing.T) {
 			return nil
 		}
 	}).client()
-	draft, previous, err := g.findReleases(curr)
-	if err != nil || draft == nil || draft.Tag != curr || previous == nil || previous.ID != 2 {
-		t.Fatal("unexpected release selection", draft, previous, err)
+	draft, h, err := g.findReleases(curr)
+	if err != nil || draft == nil || draft.Tag != curr || h.previous == nil || h.previous.ID != 2 {
+		t.Fatal("unexpected release selection", draft, h, err)
 	}
 }
 
@@ -78,9 +78,13 @@ func TestPluginChanges(t *testing.T) {
 	change(6, "combined", "合并分支", "from :5\nmerge :2\nM 100644 inline README.md\ndata 1\nc")
 	importData(input.String())
 	base, current := ref("base"), ref("combined")
-	prev := &release{Tag: tagPrefix + base}
+	prev := &release{Tag: tagPrefix + base, Target: base}
+	tag, err := commitTag(base)
+	if err != nil || tag != "20010909-094641" {
+		t.Fatal("wrong UTC+8 release tag", tag, err)
+	}
 	importData("reset refs/tags/" + prev.Tag + "\nfrom " + base + "\n\n")
-	for _, p := range []*release{nil, prev} {
+	for _, p := range []*release{nil, prev, {Tag: tag, Target: base}} {
 		before := base
 		if p != nil {
 			before = ref("upgrade")

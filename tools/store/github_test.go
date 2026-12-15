@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // 拦截所有请求，测试不需要网络、凭据或真实的 Release。
@@ -55,23 +56,24 @@ func mockAsset(r *http.Request, tag, name string, data []byte) asset {
 
 func TestDraftPublication(t *testing.T) {
 	const temp = "untagged-0123456789abcdef0123"
-	for _, scenario := range []string{"success", "retry", "missing", "bad digest", "master moved", "duplicate", "conflicting tag", "wrong URL", "bad label", "bad catalog", "changed URL", "network", "other draft", "draft after publish"} {
+	for _, scenario := range []string{"success", "retry", "missing", "bad digest", "master moved", "duplicate", "conflicting tag", "late collision", "wrong URL", "bad label", "bad catalog", "changed URL", "network", "other draft", "draft after publish", "externally published"} {
 		t.Run(scenario, func(t *testing.T) {
-			name, savedName := "自选-示例(v1.0)(甲 & 乙+丙)", "示例.v1.0.zip"
-			if scenario == "success" || scenario == "retry" {
-				name, savedName = "1.11插件平台linux版(6968-1155)(必须先启用这个)", "1.11.linux.6968-1155.zip"
-			}
-			order := []string{name + ".zip", catalogName}
+			const name = "1.11插件平台linux版(6968-1155)(必须先启用这个)"
+			savedName := zipName(name)
+			order := []string{savedName, catalogName}
 			b := fixtureBuild(t, strings.Repeat("a", 40), 4, name)
-			draft := release{ID: 7, Tag: tagPrefix + b.Commit, Target: b.Commit, Draft: true, UploadURL: uploads + "7/assets{?name,label}", HTMLURL: releasePages + "tag/" + temp}
+			draft := release{ID: 7, Tag: "20261215-114707", Target: b.Commit, Draft: true, UploadURL: uploads + "7/assets{?name,label}", HTMLURL: releasePages + "tag/" + temp}
 			publicLink := releasePages + "download/" + draft.Tag + "/" + url.PathEscape(savedName)
-			var stored []asset
+			stored := []asset{}
 			created, verified, patched, interrupted := false, false, false, false
 			g := offlineGitHub(func(r *http.Request) any {
 				switch r.Method + " " + r.URL.String() {
 				case "GET " + api + "/git/ref/tags/" + draft.Tag:
-					if scenario == "conflicting tag" {
-						return map[string]any{"object": map[string]string{"sha": strings.Repeat("c", 40)}}
+					if scenario == "duplicate" {
+						return map[string]any{"object": map[string]string{"type": "commit", "sha": b.Commit}}
+					}
+					if scenario == "conflicting tag" || (scenario == "late collision" && verified) {
+						return map[string]any{"object": map[string]string{"type": "commit", "sha": strings.Repeat("c", 40)}}
 					}
 					return http.StatusNotFound
 				case "GET " + api + "/git/ref/heads/master":
@@ -82,14 +84,14 @@ func TestDraftPublication(t *testing.T) {
 					return map[string]any{"object": map[string]string{"sha": head}}
 				case "POST " + api + "/releases":
 					var body map[string]any
-					if json.NewDecoder(r.Body).Decode(&body) != nil || created || body["draft"] != true || body["target_commitish"] != b.Commit || body["tag_name"] != draft.Tag {
+					if json.NewDecoder(r.Body).Decode(&body) != nil || created || body["draft"] != true || body["target_commitish"] != b.Commit || body["tag_name"] != draft.Tag || body["name"] != draft.Tag {
 						t.Fatal("expected exactly one draft for this commit")
 					}
 					created = true
 					return draft
 				case "GET " + api + "/releases?per_page=100&page=1":
 					if scenario == "duplicate" {
-						return []release{{Tag: draft.Tag}}
+						return []release{{ID: 7, Tag: draft.Tag, Target: b.Commit, PublishedAt: time.Unix(10, 0), HTMLURL: releasePages + "tag/" + draft.Tag}}
 					}
 					if created {
 						return []release{draft}
@@ -123,7 +125,7 @@ func TestDraftPublication(t *testing.T) {
 						t.Fatal("incomplete upload")
 					}
 					if name != catalogName {
-						if _, err := os.Stat(filepath.Join(b.out, catalogName)); !os.IsNotExist(err) || r.URL.Query().Get("label") != name {
+						if _, err := os.Stat(filepath.Join(b.out, catalogName)); !os.IsNotExist(err) || r.URL.Query().Get("label") != b.Plugins[0].Name+".zip" {
 							t.Fatal("unexpected early catalog or missing original label")
 						}
 						if scenario == "network" {
@@ -152,9 +154,14 @@ func TestDraftPublication(t *testing.T) {
 					}
 					stored = append(stored, a)
 					return a
+				case "GET " + api + "/releases/7":
+					if scenario == "externally published" {
+						draft.Draft = false
+					}
+					return draft
 				case "PATCH " + api + "/releases/7":
 					var body map[string]any
-					if !verified || patched || json.NewDecoder(r.Body).Decode(&body) != nil || body["draft"] != false || body["prerelease"] != false || body["make_latest"] != "true" || !strings.Contains(fmt.Sprint(body["body"]), "首次发布当前全部 1 项") {
+					if !verified || patched || json.NewDecoder(r.Body).Decode(&body) != nil || body["draft"] != false || body["prerelease"] != false || body["name"] != draft.Tag || body["make_latest"] != "true" || !strings.Contains(fmt.Sprint(body["body"]), "首次发布当前全部 1 项") {
 						t.Fatal("expected one final publication after verification")
 					}
 					patched = true
@@ -163,17 +170,23 @@ func TestDraftPublication(t *testing.T) {
 							stored[i].DownloadURL = strings.Replace(stored[i].DownloadURL, temp, draft.Tag, 1)
 						}
 					}
-					return release{Tag: draft.Tag, ID: draft.ID, Assets: stored}
+					return release{Tag: draft.Tag, Name: draft.Tag, ID: draft.ID, Assets: stored}
 				}
 				t.Fatalf("unexpected request %s %s", r.Method, r.URL)
 				return nil
 			}).client()
-			err := g.publish(b, "")
+			err := g.publish(b, draft.Tag, "")
+			if scenario == "conflicting tag" && (created || err == nil || !strings.Contains(err.Error(), "collision")) {
+				t.Fatal("existing tag collision should stop before creating the draft", err)
+			}
+			if scenario == "late collision" && (!verified || err == nil || !strings.Contains(err.Error(), "collision")) {
+				t.Fatal("tag appeared while staging", err)
+			}
 			if scenario == "retry" {
 				if err == nil || patched || !interrupted {
 					t.Fatal("interrupted upload must stay private")
 				}
-				err = g.publish(b, "")
+				err = g.publish(b, draft.Tag, "")
 			}
 			want := scenario == "success" || scenario == "retry"
 			if patched != (want || scenario == "draft after publish") || (err == nil) != (want || scenario == "duplicate") || (scenario == "duplicate" && created) {
@@ -210,7 +223,7 @@ func nameFailure(status int, field, code string) *http.Response {
 	return &http.Response{StatusCode: status, Status: http.StatusText(status), Body: io.NopCloser(strings.NewReader(body))}
 }
 
-func TestRenamedAssetsAndRecovery(t *testing.T) {
+func TestIdenticalContentAndRecovery(t *testing.T) {
 	const first = "a (一)"
 	const second = "a (二)"
 	const endpoint = uploads + "7/assets"
@@ -219,8 +232,8 @@ func TestRenamedAssetsAndRecovery(t *testing.T) {
 	var reference []byte
 	for _, workers := range []int{1, 4} {
 		b := fixtureBuild(t, commit, workers, second, first)
-		fallback := b.Plugins[1].zip().fallbackName()
-		var stored []asset
+		secondZIP := zipName(second)
+		stored := []asset{}
 		var requests []string
 		var manifest []byte
 		fail := true
@@ -232,13 +245,9 @@ func TestRenamedAssetsAndRecovery(t *testing.T) {
 			name := q.Get("name")
 			requests = append(requests, name)
 			switch name {
-			case first + ".zip":
-				name = "a.zip"
-			case second + ".zip":
-				return nameFailure(422, "name", "already_exists")
-			case fallback:
-				if q.Get("label") != second+".zip" {
-					t.Fatal("fallback lost the original label")
+			case zipName(first), secondZIP:
+				if q.Get("label") != b.Plugins[len(stored)].Name+".zip" {
+					t.Fatal("lost the original label")
 				}
 			case catalogName:
 			default:
@@ -250,7 +259,7 @@ func TestRenamedAssetsAndRecovery(t *testing.T) {
 			}
 			a := mockAsset(r, draft.Tag, name, data)
 			stored = append(stored, a)
-			if name == fallback && fail {
+			if name == secondZIP && fail {
 				fail = false
 				return fmt.Errorf("reply lost after storing ZIP")
 			}
@@ -259,7 +268,7 @@ func TestRenamedAssetsAndRecovery(t *testing.T) {
 			}
 			return a
 		}).client()
-		if err := g.stage(b, draft, endpoint); err == nil || len(stored) != 2 || stored[0].Digest != stored[1].Digest {
+		if err := g.stage(b, draft, endpoint, &history{}); err == nil || len(stored) != 2 || stored[0].Digest != stored[1].Digest {
 			t.Fatal("expected interrupted upload of identical ZIPs", err)
 		}
 		if _, err := os.Stat(filepath.Join(b.out, catalogName)); !os.IsNotExist(err) {
@@ -268,11 +277,11 @@ func TestRenamedAssetsAndRecovery(t *testing.T) {
 		slices.Reverse(stored)
 		for range 2 {
 			b = fixtureBuild(t, commit, workers, second, first)
-			if err := g.stage(b, draft, endpoint); err != nil {
+			if err := g.stage(b, draft, endpoint, &history{}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if !slices.Equal(requests, []string{first + ".zip", second + ".zip", fallback, catalogName}) {
+		if !slices.Equal(requests, []string{zipName(first), secondZIP, catalogName}) {
 			t.Fatal("incorrect upload order or duplicate retry", requests)
 		}
 		var parsed catalog
@@ -290,7 +299,7 @@ func TestRenamedAssetsAndRecovery(t *testing.T) {
 		}
 		reference = manifest
 		stored[0].Label = stored[1].Label
-		if g.stage(b, draft, endpoint) == nil {
+		if g.stage(b, draft, endpoint, &history{}) == nil {
 			t.Fatal("accepted duplicate labels")
 		}
 	}
@@ -298,7 +307,7 @@ func TestRenamedAssetsAndRecovery(t *testing.T) {
 
 func TestNoBlindFallback(t *testing.T) {
 	for _, response := range []*http.Response{
-		nameFailure(422, "label", "invalid"), nameFailure(422, "name", "other"),
+		nameFailure(422, "name", "already_exists"), nameFailure(422, "label", "invalid"), nameFailure(422, "name", "other"),
 		nameFailure(403, "name", "already_exists"), nameFailure(429, "name", "already_exists"),
 	} {
 		b := fixtureBuild(t, strings.Repeat("a", 40), 1, "test")
@@ -310,7 +319,7 @@ func TestNoBlindFallback(t *testing.T) {
 			calls++
 			return response
 		}).client()
-		if err := g.stage(b, release{ID: 7, Tag: tagPrefix + b.Commit}, uploads+"7/assets"); err == nil || calls != 1 {
+		if err := g.stage(b, release{ID: 7, Tag: tagPrefix + b.Commit}, uploads+"7/assets", &history{}); err == nil || calls != 1 {
 			t.Fatalf("unexpected retry on %v", response)
 		}
 	}
@@ -318,8 +327,8 @@ func TestNoBlindFallback(t *testing.T) {
 
 func TestAssetURL(t *testing.T) {
 	const tag = "store-123"
-	file := artifact{"a.zip", "abc", 42}
-	a := asset{Name: "b.zip", Label: file.Name, State: "uploaded", Size: 42, Digest: "sha256:abc"}
+	file := artifact{"b.zip", "a.zip", "abc", 42}
+	a := asset{Name: "b.zip", Label: file.Label, State: "uploaded", Size: 42, Digest: "sha256:abc"}
 	link := "https://github.com/" + repository + "/releases/download/" + tag + "/b.zip"
 	for _, bad := range []string{"", strings.Replace(link, "https:", "http:", 1),
 		strings.Replace(link, "github.com", "github.com.example.com", 1), strings.Replace(link, repository, "a/b", 1),
@@ -333,11 +342,11 @@ func TestAssetURL(t *testing.T) {
 
 func TestDraftAssetURL(t *testing.T) {
 	const temp = "untagged-0123456789abcdef0123"
-	const filename = "1.11.linux.6968-1155.zip"
+	const filename = "24b1c82d681ac68a30fd45c6f62c7f64b4f263af6e55bd9bfd19004e2c494749.zip"
 	const digest = "67449d3fa10064467d5657ae18ad3b0443206451aaa0b9b67b4e116229f0e867"
-	file := artifact{"1.11插件平台linux版(6968-1155)(必须先启用这个).zip", digest, 70039017}
-	r := release{Tag: tagPrefix + strings.Repeat("a", 40), Draft: true, HTMLURL: releasePages + "tag/" + temp}
-	a := asset{Name: filename, Label: file.Name, State: "uploaded", Size: file.Size, Digest: "sha256:" + digest,
+	file := artifact{filename, "1.11插件平台linux版(6968-1155)(必须先启用这个).zip", digest, 70039017}
+	r := release{Tag: "20261215-114707", Draft: true, HTMLURL: releasePages + "tag/" + temp}
+	a := asset{Name: filename, Label: file.Label, State: "uploaded", Size: file.Size, Digest: "sha256:" + digest,
 		DownloadURL: releasePages + "download/" + temp + "/" + filename}
 	if !a.matches(file, r) || a.publicURL(r) != releasePages+"download/"+r.Tag+"/"+filename {
 		t.Fatal("rejected the normalized Linux package")

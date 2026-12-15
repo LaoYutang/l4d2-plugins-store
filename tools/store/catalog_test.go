@@ -82,7 +82,7 @@ func TestCurrentSnapshot(t *testing.T) {
 				t.Fatalf("unexpected record %s", p.Name)
 			}
 			delete(expected, p.Name)
-			file := p.Name + ".zip"
+			file := fmt.Sprintf("%x.zip", sha256.Sum256([]byte("plugins/"+p.Name)))
 			z, err := os.ReadFile(filepath.Join(b.out, file))
 			if err != nil || int64(len(z)) != p.Size || fmt.Sprintf("%x", sha256.Sum256(z)) != p.SHA256 {
 				t.Fatalf("wrong asset for %s", p.Name)
@@ -101,6 +101,9 @@ func TestCurrentSnapshot(t *testing.T) {
 func TestParallelSnapshot(t *testing.T) {
 	const commit = "0123456789abcdef0123456789abcdef01234567"
 	const linux = "1.11插件平台linux版(6968-1155)(必须先启用这个)"
+	if zipName(linux) != "24b1c82d681ac68a30fd45c6f62c7f64b4f263af6e55bd9bfd19004e2c494749.zip" {
+		t.Fatal("changed the original public path hash")
+	}
 	const windows = "1.11插件平台windows版(6968-1155)(必须先启用这个)"
 	const special = "中文(v1.0) 空格#%&+"
 	source := func(ctx context.Context, sha string, visit func(sourcePackage) error) error {
@@ -147,7 +150,7 @@ func TestParallelSnapshot(t *testing.T) {
 			continue
 		}
 		for _, name := range append(names, "") {
-			file := name + ".zip"
+			file := zipName(name)
 			if name == "" {
 				file = catalogName
 			}
