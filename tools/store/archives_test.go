@@ -13,14 +13,14 @@ import (
 
 func TestPackageReproducible(t *testing.T) {
 	files := []packageFile{
-		{"README.md", []byte("说明")},
-		{"LICENSE", []byte("license")},
-		{smRoot + "scripting/example.sp", []byte("source fixture")},
-		{"left4dead2/scripts/vscripts/入口.nut", []byte("script fixture")},
+		{Path: "README.md", Data: []byte("说明")},
+		{Path: "LICENSE", Data: []byte("license")},
+		{Path: smRoot + "scripting/example.sp", Data: []byte("source fixture")},
+		{Path: "left4dead2/scripts/vscripts/入口.nut", Data: []byte("script fixture")},
 	}
 	build := func() []byte {
 		dest := filepath.Join(t.TempDir(), "plugin.zip")
-		if err := writePackage(dest, "普通插件", files); err != nil {
+		if err := writePackage(t.Context(), dest, "普通插件", files); err != nil {
 			t.Fatal(err)
 		}
 		data, err := os.ReadFile(dest)
@@ -67,18 +67,18 @@ func rogueFixture() []packageFile {
 	copy(smx, "FFPS")
 	binary.LittleEndian.PutUint32(smx[7:], uint32(len(smx)))
 	return []packageFile{
-		{"README.md", []byte("说明")},
-		{smRoot + "gamedata/rogue_next.respawn.txt", []byte("fixture")},
-		{smRoot + "gamedata/rogue_next.shotguns.txt", []byte("fixture")},
-		{smRoot + "plugins/rogue_next.smx", smx},
-		{"left4dead2/cfg/sourcemod/rogue_next.cfg", []byte("fixture")},
+		{Path: "README.md", Data: []byte("说明")},
+		{Path: smRoot + "gamedata/rogue_next.respawn.txt", Data: []byte("fixture")},
+		{Path: smRoot + "gamedata/rogue_next.shotguns.txt", Data: []byte("fixture")},
+		{Path: smRoot + "plugins/rogue_next.smx", Data: smx},
+		{Path: "left4dead2/cfg/sourcemod/rogue_next.cfg", Data: []byte("fixture")},
 	}
 }
 
 func TestRoguePackage(t *testing.T) {
 	files := rogueFixture()
 	dest := filepath.Join(t.TempDir(), "rogue.zip")
-	if err := writePackage(dest, "Rogue-next", files); err != nil {
+	if err := writePackage(t.Context(), dest, "Rogue-next", files); err != nil {
 		t.Fatal(err)
 	}
 	r, err := zip.OpenReader(dest)
@@ -96,7 +96,7 @@ func TestRoguePackage(t *testing.T) {
 	if validatePackage("Rogue-next", files[:4]) == nil {
 		t.Fatal("missing required configuration")
 	}
-	legacy := []packageFile{files[0], {smRoot + "plugins/rogue_buff.smx", files[3].Data}}
+	legacy := []packageFile{files[0], {Path: smRoot + "plugins/rogue_buff.smx", Data: files[3].Data}}
 	if validatePackage("旧版肉鸽", legacy) != nil || validatePackage("Rogue-next", legacy) == nil {
 		t.Fatal("incorrect legacy vs. Rogue-next package match")
 	}
@@ -115,7 +115,7 @@ func TestRoguePackage(t *testing.T) {
 	for _, disguised := range [][]byte{nested, append([]byte("preamble"), nested...), []byte("~~~sourcepawn"), {0x1f, 0x8b, 0}} {
 		files[0].Data = disguised
 		bad := filepath.Join(t.TempDir(), "bad.zip")
-		if writePackage(bad, "renamed", files) == nil {
+		if writePackage(t.Context(), bad, "renamed", files) == nil {
 			t.Error("did not reject disguised content")
 		}
 		if _, err := os.Stat(bad); !os.IsNotExist(err) {

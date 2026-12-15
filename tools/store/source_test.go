@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -38,6 +39,15 @@ func TestLFS(t *testing.T) {
 	const filename = "GeoLite2-City.mmdb"
 	data := []byte("database fixture")
 	pointer := []byte(fmt.Sprintf("version https://git-lfs.github.com/spec/v1\noid sha256:%x\nsize %d\n", sha256.Sum256(data), len(data)))
+	read := func() ([]byte, error) {
+		obj, err := resolveLFS(root, filename, pointer)
+		if err != nil {
+			return nil, err
+		}
+		var buf bytes.Buffer
+		err = obj.copyTo(&buf)
+		return buf.Bytes(), err
+	}
 	if _, err := resolveLFS(root, filename, pointer); err == nil {
 		t.Fatal("accepted missing LFS file")
 	}
@@ -45,18 +55,59 @@ func TestLFS(t *testing.T) {
 		if err := root.WriteFile(filename, bad, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := resolveLFS(root, filename, pointer); err == nil {
+		if _, err := read(); err == nil {
 			t.Fatal("accepted invalid LFS content")
 		}
 	}
 	if err := root.WriteFile(filename, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	got, err := resolveLFS(root, filename, pointer)
+	got, err := read()
 	if err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("missing resolved database: %v", err)
 	}
 	if _, err := resolveLFS(root, filename, data); err == nil {
 		t.Fatal("accepted missing LFS metadata")
+	}
+}
+
+func TestStreamingLFS(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	const name = "database.mmdb"
+	data := bytes.Repeat([]byte("large database fixture"), 1<<16)
+	pointer := []byte(fmt.Sprintf("version https://git-lfs.github.com/spec/v1\noid sha256:%x\nsize %d\n", sha256.Sum256(data), len(data)))
+	if err := root.WriteFile(name, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	obj, err := resolveLFS(root, name, pointer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := func(f packageFile) ([]byte, error) {
+		dest := filepath.Join(t.TempDir(), "platform.zip")
+		if err := writePackage(t.Context(), dest, "platform", []packageFile{f}); err != nil {
+			return nil, err
+		}
+		return os.ReadFile(dest)
+	}
+	file := packageFile{Path: "left4dead2/" + name, lfs: obj}
+	streamed, err := archive(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := archive(packageFile{Path: file.Path, Data: data})
+	if err != nil || !bytes.Equal(streamed, original) {
+		t.Fatal("streaming changed the ZIP", err)
+	}
+	data[len(data)-1] ^= 1
+	if err := root.WriteFile(name, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := archive(file); err == nil {
+		t.Fatal("accepted modified LFS object after inventory")
 	}
 }

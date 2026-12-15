@@ -18,6 +18,7 @@ const api = "https://api.github.com/repos/" + repository
 const uploads = "https://uploads.github.com/repos/" + repository + "/releases/"
 
 var errNotFound = errors.New("GitHub resource not found")
+var errAssetName = errors.New("GitHub rejected the asset name")
 
 type github struct {
 	client        *http.Client
@@ -26,8 +27,9 @@ type github struct {
 }
 
 type asset struct {
-	Name, State, Digest string
-	Size                int64
+	Name, Label, State, Digest string
+	Size                       int64
+	DownloadURL                string `json:"browser_download_url"`
 }
 
 type release struct {
@@ -39,8 +41,34 @@ type release struct {
 	UploadURL         string    `json:"upload_url"`
 }
 
-func (a asset) matches(file artifact) bool {
-	return a.State == "uploaded" && a.Name == file.Name && a.Size == file.Size && a.Digest == "sha256:"+file.SHA256
+func (a asset) matches(file artifact, tag string) bool {
+	if a.State != "uploaded" || a.Size != file.Size || a.Digest != "sha256:"+file.SHA256 {
+		return false
+	}
+	if file.Name == catalogName {
+		if a.Name != catalogName || a.Label != "" {
+			return false
+		}
+	} else if a.Label != file.Name || !strings.HasSuffix(a.Name, ".zip") || invalidComponent.MatchString(a.Name) || strings.Contains(a.Name, "/") {
+		return false
+	}
+	u, err := url.Parse(a.DownloadURL)
+	return err == nil && u.Scheme == "https" && u.Host == "github.com" && u.User == nil &&
+		u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" &&
+		u.Path == "/"+repository+"/releases/download/"+tag+"/"+a.Name
+}
+
+// 422 也可能是限流或其他参数错误，只处理 GitHub 明确指向附件名的拒绝。
+func rejectedAssetName(body io.Reader) bool {
+	var detail struct {
+		Errors []struct{ Resource, Field, Code string }
+	}
+	if json.NewDecoder(io.LimitReader(body, 64<<10)).Decode(&detail) != nil || len(detail.Errors) != 1 {
+		return false
+	}
+	e := detail.Errors[0]
+	return e.Resource == "ReleaseAsset" && e.Field == "name" &&
+		(e.Code == "already_exists" || e.Code == "too_long" || e.Code == "invalid")
 }
 
 // 所有写请求只发往固定的 GitHub API，正文和签名下载地址不写入日志。
@@ -90,6 +118,10 @@ func (g github) request(method, endpoint string, body any, result any) error {
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
 		return fmt.Errorf("%s %s: %w", method, endpoint, errNotFound)
+	}
+	if resp.StatusCode == http.StatusUnprocessableEntity && method == "POST" &&
+		strings.HasPrefix(endpoint, uploads) && rejectedAssetName(resp.Body) {
+		return errAssetName
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("%s %s: %s", method, endpoint, resp.Status)
@@ -203,42 +235,8 @@ func (g github) publish(b *build, before string) error {
 		return fmt.Errorf("unexpected draft for %s", tag)
 	}
 	endpoint := fmt.Sprintf("%s/releases/%d", api, draft.ID)
-	existing, err := g.assets(draft.ID)
-	if err != nil {
+	if err := g.stage(b, *draft, upload); err != nil {
 		return err
-	}
-	for _, file := range b.uploads {
-		if a, ok := existing[file.Name]; ok {
-			if a.matches(file) {
-				continue
-			}
-			return fmt.Errorf("draft asset mismatch: %s", file.Name)
-		}
-		f, err := os.Open(filepath.Join(b.out, file.Name))
-		if err != nil {
-			return err
-		}
-		var saved asset
-		err = g.request("POST", upload+"?name="+file.Name, f, &saved)
-		f.Close()
-		if err != nil {
-			return err
-		}
-		if !saved.matches(file) {
-			return fmt.Errorf("upload failed verification: %s", file.Name)
-		}
-	}
-	verified, err := g.assets(draft.ID)
-	if err != nil {
-		return err
-	}
-	if len(verified) != len(b.uploads) {
-		return fmt.Errorf("unexpected draft asset count")
-	}
-	for _, file := range b.uploads {
-		if !verified[file.Name].matches(file) {
-			return fmt.Errorf("draft failed verification: %s", file.Name)
-		}
 	}
 	if err := g.checkTag(b.Commit); err != nil {
 		return err
@@ -254,5 +252,105 @@ func (g github) publish(b *build, before string) error {
 		return fmt.Errorf("unexpected publication response for %s", tag)
 	}
 	fmt.Println("Published", tag)
+	return nil
+}
+
+// 名称可由 GitHub 改写。用原始文件名作标签，重跑时不按摘要猜所属目录。
+func (g github) uploadFile(out, endpoint string, file artifact, name string) (asset, error) {
+	f, err := os.Open(filepath.Join(out, file.localName()))
+	if err != nil {
+		return asset{}, err
+	}
+	defer f.Close()
+	query := url.Values{"name": {name}}
+	if file.Name != catalogName {
+		query.Set("label", file.Name)
+	}
+	var saved asset
+	err = g.request("POST", endpoint+"?"+query.Encode(), f, &saved)
+	return saved, err
+}
+
+func (g github) stage(b *build, draft release, upload string) error {
+	start := time.Now()
+	existing, err := g.assets(draft.ID)
+	if err != nil {
+		return err
+	}
+	byLabel := make(map[string]asset)
+	for name, a := range existing {
+		if name == catalogName {
+			continue
+		}
+		if _, duplicate := byLabel[a.Label]; duplicate || a.Label == "" {
+			return fmt.Errorf("missing or ambiguous draft label for %q", name)
+		}
+		byLabel[a.Label] = a
+	}
+	// 在续传前先拒绝未知、损坏或无法绑定到本次提交的附件。
+	reused := 0
+	for _, p := range b.Plugins {
+		file := p.zip()
+		if a, ok := byLabel[file.Name]; ok {
+			if !a.matches(file, draft.Tag) {
+				return fmt.Errorf("draft asset mismatch: %s", file.Name)
+			}
+			reused++
+		}
+	}
+	if reused != len(byLabel) {
+		return fmt.Errorf("unexpected ZIP in draft")
+	}
+	for i, p := range b.Plugins {
+		file := p.zip()
+		a, ok := byLabel[file.Name]
+		if !ok {
+			a, err = g.uploadFile(b.out, upload, file, file.Name)
+			if errors.Is(err, errAssetName) {
+				a, err = g.uploadFile(b.out, upload, file, file.fallbackName())
+			}
+			if err != nil {
+				return err
+			}
+			if _, duplicate := existing[a.Name]; duplicate || !a.matches(file, draft.Tag) {
+				return fmt.Errorf("upload failed verification: %s", file.Name)
+			}
+			existing[a.Name] = a
+		}
+		b.Plugins[i].DownloadURL = &a.DownloadURL
+	}
+
+	// 只有所有 ZIP 都取得真实下载链接后才能生成和上传正式清单。
+	file, err := b.writeCatalog()
+	if err != nil {
+		return err
+	}
+	saved, ok := existing[catalogName]
+	if !ok {
+		saved, err = g.uploadFile(b.out, upload, file, catalogName)
+		if err != nil {
+			return err
+		}
+		existing[catalogName] = saved
+	}
+	if !saved.matches(file, draft.Tag) {
+		return fmt.Errorf("catalog failed verification")
+	}
+	fmt.Printf("Staged %d ZIPs (%d reused) and %s in %s.\n", len(b.Plugins), reused, catalogName, time.Since(start).Round(time.Millisecond))
+
+	start = time.Now()
+	verified, err := g.assets(draft.ID)
+	if err != nil {
+		return err
+	}
+	if len(verified) != len(b.Plugins)+1 {
+		return fmt.Errorf("unexpected draft asset count")
+	}
+	for name, want := range existing {
+		if verified[name] != want {
+			return fmt.Errorf("draft failed verification: %s", name)
+		}
+	}
+	fmt.Printf("Verified %d draft assets in %s.\n", len(verified), time.Since(start).Round(time.Millisecond))
 	return nil
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -20,7 +21,12 @@ func run() error {
 	publish := flag.Bool("publish", false, "publish from the master push workflow")
 	out := flag.String("out", "", "keep dry-run files in a new directory relative to repository root")
 	ref := flag.String("commit", "", "full local commit hash for an offline dry run (defaults to HEAD)")
+	maxWorkers := min(runtime.GOMAXPROCS(0), 4)
+	workers := flag.Int("workers", maxWorkers, "parallel ZIP workers (1 for serial packaging)")
 	flag.Parse()
+	if *workers < 1 || *workers > maxWorkers {
+		return fmt.Errorf("workers must be between 1 and %d", maxWorkers)
+	}
 	if flag.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments")
 	}
@@ -48,26 +54,36 @@ func run() error {
 	if !fullSHA.MatchString(commit) {
 		return fmt.Errorf("expected full source commit SHA")
 	}
-	if *out == "" {
+	keep := *out != ""
+	if keep {
+		err = os.Mkdir(*out, 0o755)
+	} else {
 		*out, err = os.MkdirTemp("", "store-")
-		if err != nil {
-			return err
+	}
+	if err != nil {
+		return err
+	}
+	complete := false
+	defer func() {
+		if !keep || !complete {
+			os.RemoveAll(*out)
 		}
-		defer os.RemoveAll(*out)
-	} else if err = os.Mkdir(*out, 0o755); err != nil {
-		return err
-	}
+	}()
 
+	start := time.Now()
 	b := newBuild(commit, *out)
-	if err := readPlugins(commit, b.add); err != nil {
+	if err := b.pack(*workers, readPlugins); err != nil {
 		return err
 	}
-	if err := b.finish(); err != nil {
-		return err
-	}
+	fmt.Printf("Built and verified %d ZIPs for %s in %s (%d workers).\n", len(b.Plugins), commit, time.Since(start).Round(time.Millisecond), *workers)
 	if *publish {
 		g := github{client: &http.Client{Timeout: 5 * time.Minute}, token: os.Getenv("GITHUB_TOKEN"), writeInterval: time.Second}
 		return g.publish(b, os.Getenv("STORE_PUSH_BEFORE"))
 	}
+	if _, err := b.writeCatalog(); err != nil {
+		return err
+	}
+	complete = true
+	fmt.Println("Offline preview: downloadUrl is null until upload.")
 	return nil
 }
