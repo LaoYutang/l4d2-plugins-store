@@ -1,0 +1,61 @@
+name: Plugin store
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'plugins/**'
+      - '.gitattributes'
+      - '.github/workflows/plugin-store.yml'
+      - 'tools/store/*.go'
+      - 'tools/store/go.mod'
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          lfs: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - run: go -C tools/store test ./...
+      - name: Build and verify all packages offline
+        run: go -C tools/store run .
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository == 'LaoYutang/l4d2-plugins-store'
+    permissions:
+      contents: write
+    concurrency:
+      group: plugin-store-master
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      # 排队或重跑后读取当前 master，避免旧任务把 latest 切回旧提交。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+          lfs: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - run: go -C tools/store test ./...
+      - name: Publish the verified snapshot
+        env:
+          STORE_PUSH_BEFORE: ${{ github.event.before }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: go -C tools/store run . -publish
