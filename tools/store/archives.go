@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 type packageFile struct {
 	Path string // 相对 ZIP 根目录，使用正斜杠。
 	Data []byte
+	lfs  *lfsObject
 }
 
 // 无论在哪个系统打包，都须能在 Linux 和 Windows 安全解压。
@@ -117,7 +119,7 @@ func validRogueFile(name string, data []byte) bool {
 	return len(data) > 0 && utf8.Valid(data) && !unsafeRogueText.Match(data)
 }
 
-func writePackage(dest, directory string, files []packageFile) error {
+func writePackage(ctx context.Context, dest, directory string, files []packageFile) error {
 	if err := validatePackage(directory, files); err != nil {
 		return err
 	}
@@ -135,7 +137,7 @@ func writePackage(dest, directory string, files []packageFile) error {
 	if err != nil {
 		return err
 	}
-	err = writeZip(out, files)
+	err = writeZip(ctx, out, files)
 	if closeErr := out.Close(); err == nil {
 		err = closeErr
 	}
@@ -152,31 +154,60 @@ func writePackage(dest, directory string, files []packageFile) error {
 	if len(archive.File) != len(files) {
 		return fmt.Errorf("unexpected entry count in %q", dest)
 	}
+	// 每个包复用一块解压缓冲区，避免同时保留多份平台文件。
+	var buf bytes.Buffer
 	for i, entry := range archive.File {
-		if entry.Name != files[i].Path || !entry.Mode().IsRegular() || entry.UncompressedSize64 != uint64(len(files[i].Data)) {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		file := files[i]
+		size := int64(len(file.Data))
+		if file.lfs != nil {
+			size = file.lfs.size
+		}
+		if entry.Name != file.Path || !entry.Mode().IsRegular() || entry.UncompressedSize64 != uint64(size) {
 			return fmt.Errorf("unexpected entry %q in %q", entry.Name, dest)
 		}
-		data, err := fs.ReadFile(archive, entry.Name)
+		r, err := entry.Open()
 		if err != nil {
 			return err
 		}
-		if !bytes.Equal(data, files[i].Data) || (rogue && !validRogueFile(entry.Name, data)) {
-			return fmt.Errorf("invalid ZIP contents at %q", entry.Name)
+		if file.lfs != nil {
+			err = file.lfs.verify(r, io.Discard)
+		} else {
+			buf.Reset()
+			buf.Grow(len(file.Data) + bytes.MinRead)
+			_, err = buf.ReadFrom(r)
+			if err == nil && (!bytes.Equal(buf.Bytes(), file.Data) || (rogue && !validRogueFile(entry.Name, buf.Bytes()))) {
+				err = fmt.Errorf("invalid ZIP contents at %q", entry.Name)
+			}
+		}
+		r.Close()
+		if err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func writeZip(out io.Writer, files []packageFile) error {
+func writeZip(ctx context.Context, out io.Writer, files []packageFile) error {
 	w := zip.NewWriter(out)
 	for _, file := range files {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
 		header := &zip.FileHeader{Name: file.Path, Method: zip.Deflate, Modified: time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC)}
 		header.SetMode(0o644)
 		entry, err := w.CreateHeader(header)
 		if err != nil {
 			return err
 		}
-		if _, err = entry.Write(file.Data); err != nil {
+		if file.lfs != nil {
+			err = file.lfs.copyTo(entry)
+		} else {
+			_, err = entry.Write(file.Data)
+		}
+		if err != nil {
 			return err
 		}
 	}

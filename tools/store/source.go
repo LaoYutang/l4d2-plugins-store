@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -64,12 +65,17 @@ func inventory(tree []byte) ([]sourcePackage, string, error) {
 
 var lfsPointer = regexp.MustCompile(`^version https://git-lfs.github.com/spec/v1\noid sha256:([0-9a-f]{64})\nsize ([0-9]+)\n?$`)
 
-func resolveLFS(root *os.Root, filename string, data []byte) ([]byte, error) {
+type lfsObject struct {
+	root, filename, digest string
+	size                   int64
+}
+
+func resolveLFS(root *os.Root, filename string, data []byte) (*lfsObject, error) {
 	if !bytes.HasPrefix(data, []byte("version https://git-lfs.github.com/")) {
 		if strings.EqualFold(path.Ext(filename), ".mmdb") {
 			return nil, fmt.Errorf("%s: missing Git LFS metadata", filename)
 		}
-		return data, nil
+		return nil, nil
 	}
 	pointer := lfsPointer.FindSubmatch(data)
 	if pointer == nil {
@@ -82,14 +88,34 @@ func resolveLFS(root *os.Root, filename string, data []byte) ([]byte, error) {
 	if !info.Mode().IsRegular() || info.Size() <= 0 || strconv.FormatInt(info.Size(), 10) != string(pointer[2]) {
 		return nil, fmt.Errorf("%s: missing or wrong-sized LFS object, run git lfs pull", filename)
 	}
-	body, err := root.ReadFile(filename)
+	return &lfsObject{root.Name(), filename, string(pointer[1]), info.Size()}, nil
+}
+
+// 按需流式读取大对象，压缩和解压复核时都以提交中的指针为准。
+func (o *lfsObject) copyTo(dst io.Writer) error {
+	f, err := os.OpenInRoot(o.root, o.filename)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if fmt.Sprintf("%x", sha256.Sum256(body)) != string(pointer[1]) || bytes.HasPrefix(body, []byte("version https://git-lfs.github.com/")) {
-		return nil, fmt.Errorf("%s: invalid Git LFS content", filename)
+	defer f.Close()
+	return o.verify(f, dst)
+}
+
+func (o *lfsObject) verify(src io.Reader, dst io.Writer) error {
+	r := bufio.NewReader(src)
+	const prefix = "version https://git-lfs.github.com/"
+	if head, _ := r.Peek(len(prefix)); string(head) == prefix {
+		return fmt.Errorf("%s: unresolved Git LFS pointer", o.filename)
 	}
-	return body, nil
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(dst, h), r)
+	if err != nil {
+		return err
+	}
+	if n != o.size || fmt.Sprintf("%x", h.Sum(nil)) != o.digest {
+		return fmt.Errorf("%s: invalid Git LFS content", o.filename)
+	}
+	return nil
 }
 
 func readBlob(r *bufio.Reader) ([]byte, error) {
@@ -116,7 +142,7 @@ func readBlob(r *bufio.Reader) ([]byte, error) {
 }
 
 // 只读提交里的 blob，避免未跟踪文件、工作区改动和 autocrlf 影响发布。
-func readPlugins(commit string, visit func(string, []packageFile) error) error {
+func readPlugins(ctx context.Context, commit string, visit func(sourcePackage) error) error {
 	tree, err := git("ls-tree", "-rz", commit, "--", "plugins")
 	if err != nil {
 		return err
@@ -130,7 +156,7 @@ func readPlugins(commit string, visit func(string, []packageFile) error) error {
 		return err
 	}
 	defer root.Close()
-	cmd := exec.Command("git", "cat-file", "--batch")
+	cmd := exec.CommandContext(ctx, "git", "cat-file", "--batch")
 	cmd.Stdin, cmd.Stderr = strings.NewReader(ids), os.Stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -149,17 +175,32 @@ func readPlugins(commit string, visit func(string, []packageFile) error) error {
 	for g, group := range groups {
 		dir, files := group.directory, group.files
 		for i, f := range files {
+			if err := context.Cause(ctx); err != nil {
+				return err
+			}
 			data, err := readBlob(r)
 			if err != nil {
 				return err
 			}
-			files[i].Data, err = resolveLFS(root, "plugins/"+dir+"/"+f.Path, data)
+			obj, err := resolveLFS(root, "plugins/"+dir+"/"+f.Path, data)
 			if err != nil {
 				return err
 			}
+			if obj == nil {
+				files[i].Data = data
+			} else if isRoguePackage(dir, files) {
+				// 肉鸽文件必须先做完整内容检查。
+				var content bytes.Buffer
+				if err := obj.copyTo(&content); err != nil {
+					return err
+				}
+				files[i].Data = content.Bytes()
+			} else {
+				files[i].lfs = obj
+			}
 		}
-		if err := visit(dir, files); err != nil {
-			return fmt.Errorf("%s: %w", dir, err)
+		if err := visit(group); err != nil {
+			return err
 		}
 		groups[g].files = nil
 	}

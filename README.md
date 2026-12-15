@@ -23,7 +23,7 @@ l4d2-plugins-store/
 
 ## 下载当前插件
 
-首次自动发布后，[最新清单 plugins.json](https://github.com/LaoYutang/l4d2-plugins-store/releases/latest/download/plugins.json) 列出当前 `plugins/` 下的全部插件目录，每个目录对应一个 ZIP。`name` 保留完整目录名，`downloadUrl` 指向对应发布的附件，`sha256` 和 `size` 可用于校验下载文件。删除目录后，下一份清单不再列出该项。
+首次自动发布后，[最新清单 plugins.json](https://github.com/LaoYutang/l4d2-plugins-store/releases/latest/download/plugins.json) 列出当前 `plugins/` 下的全部插件目录，每个目录对应一个 ZIP。`name` 保留完整目录名。`readmeUrl` 可直接查看该版本的说明，缺少说明时为 `null`。下载请使用 `downloadUrl`，GitHub 可能改写附件文件名。`sha256` 和 `size` 可用于校验下载文件。删除目录后，下一份清单不再列出该项。
 
 Release 正文按提交记录列出插件变更。PR 只做试打包，合入 `master` 后的发布条件和本地验证方式见[发布说明](tools/store/README.md)。
 

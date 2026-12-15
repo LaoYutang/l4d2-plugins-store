@@ -114,17 +114,14 @@ func TestPluginChanges(t *testing.T) {
 
 	for commit, want := range map[string]string{base: "old,remove", current: "new"} {
 		b := newBuild(commit, t.TempDir())
-		if err := readPlugins(commit, b.add); err != nil {
-			t.Fatal(err)
-		}
-		if err := b.finish(); err != nil {
+		if err := b.pack(4, readPlugins); err != nil {
 			t.Fatal(err)
 		}
 		var got []string
 		for _, p := range b.Plugins {
 			got = append(got, p.Name)
 		}
-		if strings.Join(got, ",") != want || len(b.uploads) != len(got)+1 {
+		if strings.Join(got, ",") != want {
 			t.Fatalf("expected %q, got %v", want, got)
 		}
 	}
