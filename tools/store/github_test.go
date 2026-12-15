@@ -54,12 +54,17 @@ func mockAsset(r *http.Request, tag, name string, data []byte) asset {
 }
 
 func TestDraftPublication(t *testing.T) {
-	const name = "自选-示例(v1.0)(甲 & 乙+丙)"
-	order := []string{name + ".zip", catalogName}
-	for _, scenario := range []string{"success", "retry", "missing", "bad digest", "master moved", "duplicate", "conflicting tag", "wrong URL", "bad label", "bad catalog", "changed URL", "network"} {
+	const temp = "untagged-0123456789abcdef0123"
+	for _, scenario := range []string{"success", "retry", "missing", "bad digest", "master moved", "duplicate", "conflicting tag", "wrong URL", "bad label", "bad catalog", "changed URL", "network", "other draft", "draft after publish"} {
 		t.Run(scenario, func(t *testing.T) {
+			name, savedName := "自选-示例(v1.0)(甲 & 乙+丙)", "示例.v1.0.zip"
+			if scenario == "success" || scenario == "retry" {
+				name, savedName = "1.11插件平台linux版(6968-1155)(必须先启用这个)", "1.11.linux.6968-1155.zip"
+			}
+			order := []string{name + ".zip", catalogName}
 			b := fixtureBuild(t, strings.Repeat("a", 40), 4, name)
-			draft := release{ID: 7, Tag: tagPrefix + b.Commit, Target: b.Commit, Draft: true, UploadURL: uploads + "7/assets{?name,label}"}
+			draft := release{ID: 7, Tag: tagPrefix + b.Commit, Target: b.Commit, Draft: true, UploadURL: uploads + "7/assets{?name,label}", HTMLURL: releasePages + "tag/" + temp}
+			publicLink := releasePages + "download/" + draft.Tag + "/" + url.PathEscape(savedName)
 			var stored []asset
 			created, verified, patched, interrupted := false, false, false, false
 			g := offlineGitHub(func(r *http.Request) any {
@@ -98,6 +103,9 @@ func TestDraftPublication(t *testing.T) {
 						if scenario == "changed URL" {
 							stored[0].DownloadURL += "?changed"
 						}
+						if scenario == "retry" {
+							stored[0].DownloadURL = publicLink
+						}
 						verified = true
 					}
 					return stored
@@ -121,17 +129,20 @@ func TestDraftPublication(t *testing.T) {
 						if scenario == "network" {
 							return fmt.Errorf("network failure")
 						}
-						name = "示例.v1.0.zip"
+						name = savedName
 					} else {
 						var parsed catalog
 						if json.Unmarshal(data, &parsed) != nil || len(parsed.Plugins) != 1 || parsed.Plugins[0].DownloadURL == nil ||
-							*parsed.Plugins[0].DownloadURL != stored[0].DownloadURL || parsed.Plugins[0].Name+".zip" != stored[0].Label {
+							*parsed.Plugins[0].DownloadURL != publicLink || parsed.Plugins[0].Name+".zip" != stored[0].Label || bytes.Contains(data, []byte("untagged-")) {
 							t.Fatal("missing real ZIP URL")
 						}
 					}
-					a := mockAsset(r, draft.Tag, name, data)
+					a := mockAsset(r, temp, name, data)
+					if scenario == "other draft" && name == catalogName {
+						a.DownloadURL = strings.Replace(a.DownloadURL, temp, "untagged-1234", 1)
+					}
 					if scenario == "wrong URL" {
-						a.DownloadURL = strings.Replace(a.DownloadURL, draft.Tag, "other-tag", 1)
+						a.DownloadURL = strings.Replace(a.DownloadURL, temp, "other-tag", 1)
 					}
 					if scenario == "bad label" {
 						a.Label = ""
@@ -147,7 +158,12 @@ func TestDraftPublication(t *testing.T) {
 						t.Fatal("expected one final publication after verification")
 					}
 					patched = true
-					return release{Tag: draft.Tag, ID: draft.ID}
+					if scenario != "draft after publish" {
+						for i := range stored {
+							stored[i].DownloadURL = strings.Replace(stored[i].DownloadURL, temp, draft.Tag, 1)
+						}
+					}
+					return release{Tag: draft.Tag, ID: draft.ID, Assets: stored}
 				}
 				t.Fatalf("unexpected request %s %s", r.Method, r.URL)
 				return nil
@@ -160,7 +176,7 @@ func TestDraftPublication(t *testing.T) {
 				err = g.publish(b, "")
 			}
 			want := scenario == "success" || scenario == "retry"
-			if patched != want || (err == nil) != (want || scenario == "duplicate") || (scenario == "duplicate" && created) {
+			if patched != (want || scenario == "draft after publish") || (err == nil) != (want || scenario == "duplicate") || (scenario == "duplicate" && created) {
 				t.Fatalf("published=%v, created=%v, error=%v", patched, created, err)
 			}
 		})
@@ -309,8 +325,59 @@ func TestAssetURL(t *testing.T) {
 		strings.Replace(link, "github.com", "github.com.example.com", 1), strings.Replace(link, repository, "a/b", 1),
 		strings.Replace(link, "b.zip", "a.zip", 1), link + "?token=bad", link + "#other"} {
 		a.DownloadURL = bad
-		if a.matches(file, tag) {
+		if a.matches(file, release{Tag: tag}) {
 			t.Fatalf("accepted %q", bad)
 		}
+	}
+}
+
+func TestDraftAssetURL(t *testing.T) {
+	const temp = "untagged-0123456789abcdef0123"
+	const filename = "1.11.linux.6968-1155.zip"
+	const digest = "67449d3fa10064467d5657ae18ad3b0443206451aaa0b9b67b4e116229f0e867"
+	file := artifact{"1.11插件平台linux版(6968-1155)(必须先启用这个).zip", digest, 70039017}
+	r := release{Tag: tagPrefix + strings.Repeat("a", 40), Draft: true, HTMLURL: releasePages + "tag/" + temp}
+	a := asset{Name: filename, Label: file.Name, State: "uploaded", Size: file.Size, Digest: "sha256:" + digest,
+		DownloadURL: releasePages + "download/" + temp + "/" + filename}
+	if !a.matches(file, r) || a.publicURL(r) != releasePages+"download/"+r.Tag+"/"+filename {
+		t.Fatal("rejected the normalized Linux package")
+	}
+	for _, bad := range []string{"", r.HTMLURL + "/other", r.HTMLURL + "?other",
+		strings.Replace(r.HTMLURL, repository, "other/repo", 1),
+		strings.Replace(r.HTMLURL, "github.com", "github.com.example.com", 1)} {
+		wrong := r
+		wrong.HTMLURL = bad
+		if a.matches(file, wrong) {
+			t.Fatalf("trusted unrelated draft page %q", bad)
+		}
+	}
+	for _, change := range []func(*asset){
+		func(b *asset) { b.State = "starter" },
+		func(b *asset) { b.Size++ },
+		func(b *asset) { b.Digest += "0" },
+		func(b *asset) { b.Label = "\uFFFD.zip" },
+		func(b *asset) { b.Name = "other.zip" },
+		func(b *asset) { b.DownloadURL = strings.Replace(b.DownloadURL, temp, "untagged-1234", 1) },
+		func(b *asset) {
+			b.DownloadURL = strings.Replace(b.DownloadURL, "github.com", "github.com@other.com", 1)
+		},
+		func(b *asset) { b.DownloadURL = strings.Replace(b.DownloadURL, filename, "..%2F"+filename, 1) },
+		func(b *asset) { b.DownloadURL = strings.Replace(b.DownloadURL, filename, "%ZZ.zip", 1) },
+	} {
+		wrong := a
+		change(&wrong)
+		if wrong.matches(file, r) {
+			t.Fatalf("accepted mismatched asset %+v", wrong)
+		}
+	}
+	a.Name = "更新 +.zip"
+	const escaped = "%E6%9B%B4%E6%96%B0%20%2B.zip"
+	a.DownloadURL = releasePages + "download/" + temp + "/" + escaped
+	if got := a.publicURL(r); got != releasePages+"download/"+r.Tag+"/"+escaped {
+		t.Fatal("changed filename escaping", got)
+	}
+	r.Draft = false
+	if a.matches(file, r) {
+		t.Fatal("published release accepted a draft link")
 	}
 }
