@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"runtime"
 	"strings"
 	"time"
 )
@@ -21,7 +20,7 @@ func run() error {
 	publish := flag.Bool("publish", false, "publish from the master push workflow")
 	out := flag.String("out", "", "keep dry-run files in a new directory relative to repository root")
 	ref := flag.String("commit", "", "full local commit hash for an offline dry run (defaults to HEAD)")
-	maxWorkers := min(runtime.GOMAXPROCS(0), 4)
+	maxWorkers := 4
 	workers := flag.Int("workers", maxWorkers, "parallel ZIP workers (1 for serial packaging)")
 	flag.Parse()
 	if *workers < 1 || *workers > maxWorkers {
@@ -54,6 +53,10 @@ func run() error {
 	if !fullSHA.MatchString(commit) {
 		return fmt.Errorf("expected full source commit SHA")
 	}
+	tag, err := commitTag(commit)
+	if err != nil {
+		return err
+	}
 	keep := *out != ""
 	if keep {
 		err = os.Mkdir(*out, 0o755)
@@ -78,12 +81,12 @@ func run() error {
 	fmt.Printf("Built and verified %d ZIPs for %s in %s (%d workers).\n", len(b.Plugins), commit, time.Since(start).Round(time.Millisecond), *workers)
 	if *publish {
 		g := github{client: &http.Client{Timeout: 5 * time.Minute}, token: os.Getenv("GITHUB_TOKEN"), writeInterval: time.Second}
-		return g.publish(b, os.Getenv("STORE_PUSH_BEFORE"))
+		return g.publish(b, tag, os.Getenv("STORE_PUSH_BEFORE"))
 	}
 	if _, err := b.writeCatalog(); err != nil {
 		return err
 	}
 	complete = true
-	fmt.Println("Offline preview: downloadUrl is null until upload.")
+	fmt.Printf("Offline preview for %s: downloadUrl is null until upload.\n", tag)
 	return nil
 }

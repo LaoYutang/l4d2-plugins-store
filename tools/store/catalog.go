@@ -33,25 +33,17 @@ type plugin struct {
 }
 
 type artifact struct {
-	Name   string
-	SHA256 string
-	Size   int64
+	Name, Label, SHA256 string
+	Size                int64
+}
+
+// 沿用首版公开快照的目录路径哈希。内容摘要只校验 ZIP，不参与命名。
+func zipName(directory string) string {
+	return fmt.Sprintf("%x.zip", sha256.Sum256([]byte("plugins/"+directory)))
 }
 
 func (p plugin) zip() artifact {
-	return artifact{p.Name + ".zip", p.SHA256, p.Size}
-}
-
-func (f artifact) fallbackName() string {
-	return fmt.Sprintf("plugin-%x.zip", sha256.Sum256([]byte(f.Name)))
-}
-
-// 本地文件系统的单段长度可能比 Git 目录名加上 .zip 更短。
-func (f artifact) localName() string {
-	if len(f.Name) > 255 {
-		return f.fallbackName()
-	}
-	return f.Name
+	return artifact{zipName(p.Name), p.Name + ".zip", p.SHA256, p.Size}
 }
 
 type build struct {
@@ -65,7 +57,7 @@ func newBuild(commit, out string) *build {
 
 func (b *build) compress(ctx context.Context, group sourcePackage) (plugin, error) {
 	p := plugin{Name: group.directory}
-	dest := filepath.Join(b.out, p.zip().localName())
+	dest := filepath.Join(b.out, p.zip().Name)
 	if err := writePackage(ctx, dest, group.directory, group.files); err != nil {
 		return plugin{}, err
 	}
@@ -147,5 +139,5 @@ func (b *build) writeCatalog() (artifact, error) {
 	if err := os.WriteFile(filepath.Join(b.out, catalogName), data, 0o644); err != nil {
 		return artifact{}, err
 	}
-	return artifact{catalogName, fmt.Sprintf("%x", sha256.Sum256(data)), int64(len(data))}, nil
+	return artifact{catalogName, "", fmt.Sprintf("%x", sha256.Sum256(data)), int64(len(data))}, nil
 }
