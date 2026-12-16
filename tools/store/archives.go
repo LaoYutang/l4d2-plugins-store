@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -28,6 +29,13 @@ var invalidComponent = regexp.MustCompile(`(?i)[<>:"\\|?*\x00-\x1f]|[. ]$|^(con|
 
 // 同时检查条目名和文件名，防止改名后绕过检查。按路径排序，必须整组匹配。
 const smRoot = "left4dead2/addons/sourcemod/"
+
+// 此独立版名称含“肉鸽”。仅允许这份已核对的单文件源码，其他文件仍做肉鸽内容检查。
+const (
+	siMutationDir    = "自选-特感概率变异(提取自肉鸽)(v1.0.0)(laoyutang)"
+	siMutationSource = smRoot + "scripting/l4d2_si_mutation.sp"
+	siMutationSHA256 = "7cd8782f2dc02356c0829219ff8e72b49ad159d47495830e558e3fcda61860f0"
+)
 
 var roguePackages = [][]string{
 	{"README.md", smRoot + "gamedata/rogue_next.respawn.txt", smRoot + "gamedata/rogue_next.shotguns.txt",
@@ -94,7 +102,14 @@ func validatePackage(directory string, files []packageFile) error {
 		names = append(names, f.Path)
 	}
 	slices.Sort(names)
-	for _, allowed := range roguePackages {
+	packages := roguePackages
+	if directory == siMutationDir {
+		packages = [][]string{{
+			"README.md", smRoot + "plugins/l4d2_si_mutation.smx", siMutationSource,
+			"left4dead2/cfg/sourcemod/l4d2_si_mutation.cfg",
+		}}
+	}
+	for _, allowed := range packages {
 		if slices.Equal(names, allowed) {
 			return nil
 		}
@@ -107,9 +122,12 @@ var unsafeRogueText = regexp.MustCompile(`(?im)[\x00-\x08\x0b\x0c\x0e-\x1f]|^\s*
 	`#(include|pragma|define|tryinclude)\b|(\x60{3}|~~~)\s*(sourcepawn|pawn|sp)\b|` +
 	`(public|stock|native|forward|static|void|bool|float|int)\s+(\w+\s+)?\w+\s*[(])`)
 
-func validRogueFile(name string, data []byte) bool {
+func validRogueFile(directory, name string, data []byte) bool {
 	if reader, _ := zip.NewReader(bytes.NewReader(data), int64(len(data))); reader != nil {
 		return false // 包括附加在正常文件末尾的 ZIP。
+	}
+	if directory == siMutationDir && name == siMutationSource {
+		return fmt.Sprintf("%x", sha256.Sum256(data)) == siMutationSHA256
 	}
 	if path.Ext(name) == ".smx" {
 		// 核对编译后的 SMX 文件头以及其中声明的磁盘长度。
@@ -126,7 +144,7 @@ func writePackage(ctx context.Context, dest, directory string, files []packageFi
 	rogue := isRoguePackage(directory, files)
 	if rogue {
 		for _, f := range files {
-			if !validRogueFile(f.Path, f.Data) {
+			if !validRogueFile(directory, f.Path, f.Data) {
 				return fmt.Errorf("invalid Rogue file or embedded source/archive in %q", f.Path)
 			}
 		}
@@ -178,7 +196,7 @@ func writePackage(ctx context.Context, dest, directory string, files []packageFi
 			buf.Reset()
 			buf.Grow(len(file.Data) + bytes.MinRead)
 			_, err = buf.ReadFrom(r)
-			if err == nil && (!bytes.Equal(buf.Bytes(), file.Data) || (rogue && !validRogueFile(entry.Name, buf.Bytes()))) {
+			if err == nil && (!bytes.Equal(buf.Bytes(), file.Data) || (rogue && !validRogueFile(directory, entry.Name, buf.Bytes()))) {
 				err = fmt.Errorf("invalid ZIP contents at %q", entry.Name)
 			}
 		}
