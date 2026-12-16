@@ -123,3 +123,49 @@ func TestRoguePackage(t *testing.T) {
 		}
 	}
 }
+
+func TestStandaloneSIMutation(t *testing.T) {
+	const dir = "自选-特感概率变异(提取自肉鸽)(v1.0.0)(laoyutang)"
+	var files []packageFile
+	for _, name := range []string{
+		smRoot + "scripting/l4d2_si_mutation.sp", "README.md",
+		smRoot + "plugins/l4d2_si_mutation.smx", "left4dead2/cfg/sourcemod/l4d2_si_mutation.cfg",
+	} {
+		data, err := os.ReadFile(filepath.Join("..", "..", "plugins", dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Windows 检出可能转换行尾，打包器读取的是 Git 中的 LF。
+		if filepath.Ext(name) == ".sp" {
+			data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
+		}
+		files = append(files, packageFile{Path: name, Data: data})
+	}
+	dest := filepath.Join(t.TempDir(), "standalone.zip")
+	if err := writePackage(t.Context(), dest, dir, files); err != nil {
+		t.Fatal(err)
+	}
+	for _, other := range []string{dir + "-改名", "其他肉鸽", "Rogue-next"} {
+		if validatePackage(other, files) == nil {
+			t.Errorf("accepted standalone source in %q", other)
+		}
+	}
+	for _, extra := range []string{"scripting/private.sp", "scripting/private.inc", "scripting/rogue_next.sp", "plugins/rogue_next.smx"} {
+		if validatePackage(dir, append(files, packageFile{Path: smRoot + extra})) == nil {
+			t.Errorf("accepted extra file %q", extra)
+		}
+	}
+	if validatePackage(dir, files[1:]) == nil || validatePackage(dir, rogueFixture()) == nil {
+		t.Error("accepted incomplete or substituted package")
+	}
+	for i := range files {
+		bad := slices.Clone(files)
+		bad[i].Data = []byte("#include <private>")
+		if filepath.Ext(bad[i].Path) == ".sp" {
+			bad[i].Data = []byte("changed")
+		}
+		if writePackage(t.Context(), filepath.Join(t.TempDir(), "bad.zip"), dir, bad) == nil {
+			t.Errorf("accepted unapproved source at %q", bad[i].Path)
+		}
+	}
+}
