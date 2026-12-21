@@ -1,9 +1,3 @@
-#pragma semicolon 1
-#include <sourcemod>
-#include <sdktools>
-
-#define PLUGIN_VERSION "1.0.1"
-
 #define SOUND_KILL1  "/weapons/knife/knife_hitwall1.wav"
 #define SOUND_KILL2  "/weapons/knife/knife_deploy.wav"
 
@@ -24,10 +18,9 @@ new HelpState[MAXPLAYERS+1];
 new HelpOhterState[MAXPLAYERS+1];
 new Attacker[MAXPLAYERS+1];
 new IncapType[MAXPLAYERS+1];
-new Handle:Timers[MAXPLAYERS+1];
 
 new Float:HelpStartTime[MAXPLAYERS+1];
-  
+
 new Handle:l4d_selfhelp_delay = INVALID_HANDLE;
 new Handle:l4d_selfhelp_hintdelay = INVALID_HANDLE;
 new Handle:l4d_selfhelp_durtaion = INVALID_HANDLE;
@@ -45,65 +38,73 @@ new Handle:l4d_selfhelp_kill = INVALID_HANDLE;
 
 new Handle:l4d_selfhelp_versus = INVALID_HANDLE;
 new L4D2Version=false;
-public Plugin:myinfo = 
-{
-	name = "Self Help ",
-	author = "Pan Xiaohai",
-	description = " ",
-	version = PLUGIN_VERSION,	
-}
 ConVar g_hMaxReviveCount;
+ConVar g_KitTemp;
+ConVar g_KitHealth;
+ConVar g_PillsHealth;
+new GameMode;
+
+#include "l4d_selfhelp/monitor.inc"
+
 public OnPluginStart()
 {
 	CreateConVar("l4d_selfhelp_version", PLUGIN_VERSION, " ", FCVAR_NOTIFY|FCVAR_DONTRECORD);
-	
+
 	g_hMaxReviveCount = FindConVar("survivor_max_incapacitated_count");
-	l4d_selfhelp_incap = CreateConVar("l4d_selfhelp_incap", "3", " 倒地自救 ,  0:禁止, 1:止痛药、肾上腺素, 2:医疗包, 3:①②选项都可以", FCVAR_NOTIFY);
-	l4d_selfhelp_grab = CreateConVar("l4d_selfhelp_grab", "3", " 被烟鬼控制自救,  0:禁止, 1:止痛药、肾上腺素, 2:医疗包, 3:①②选项都可以", FCVAR_NOTIFY);
-	l4d_selfhelp_pounce = CreateConVar("l4d_selfhelp_pounce", "3", " 被猎人控制自救, 0:禁止, 1:止痛药、肾上腺素, 2:医疗包, 3:①②选项都可以", FCVAR_NOTIFY);
-	l4d_selfhelp_ride = CreateConVar("l4d_selfhelp_ride", "3", " 被猴子控制自救, 0:禁止, 1:止痛药、肾上腺素, 2:医疗包, 3:①②选项都可以", FCVAR_NOTIFY);
-	l4d_selfhelp_pummel = CreateConVar("l4d_selfhelp_pummel", "3", " 被大牛控制自救, 0:禁止, 1:止痛药、肾上腺素, 2:医疗包, 3:①②选项都可以", FCVAR_NOTIFY);
-	l4d_selfhelp_edgegrab = CreateConVar("l4d_selfhelp_edgegrab", "3", " 挂边自救 , 0:禁止, 1:止痛药、肾上腺素, 2:医疗包, 3:①②选项都可以", FCVAR_NOTIFY);
-	l4d_selfhelp_eachother = CreateConVar("l4d_selfhelp_eachother", "1", " 倒地互救 , 0: 禁止, 1 :启动", FCVAR_NOTIFY);
-	l4d_selfhelp_pickup = CreateConVar("l4d_selfhelp_pickup", "1", " 倒地捡东西 , 0: 禁止, 1 :启动", FCVAR_NOTIFY);
-	l4d_selfhelp_kill = CreateConVar("l4d_selfhelp_kill", "1", " 被控自救会杀死控制你的特感", FCVAR_NOTIFY);
-	l4d_selfhelp_hintdelay = CreateConVar("l4d_selfhelp_hintdelay", "2", " 弹出提示的延时", FCVAR_NOTIFY);
-	l4d_selfhelp_delay = CreateConVar("l4d_selfhelp_delay", "1", " 多少秒后可以自救", FCVAR_NOTIFY);
-	l4d_selfhelp_durtaion = CreateConVar("l4d_selfhelp_durtaion", "3", " 自救需要多少秒", FCVAR_NOTIFY);
-	l4d_selfhelp_versus = CreateConVar("l4d_selfhelp_versus", "1", " 对抗模式自救, 0:禁止, 1:启动", FCVAR_NOTIFY);	
-	
-	//AutoExecConfig(true, "l4d_selfhelp_en");
+	l4d_selfhelp_incap = CreateConVar("l4d_selfhelp_incap", "3", "倒地时可用的自救道具。0=禁用，1=仅限止痛药或肾上腺素，2=仅限医疗包，3=两类均可。", FCVAR_NOTIFY);
+	l4d_selfhelp_grab = CreateConVar("l4d_selfhelp_grab", "3", "被烟鬼拉住时可用的自救道具。0=禁用，1=仅限止痛药或肾上腺素，2=仅限医疗包，3=两类均可。", FCVAR_NOTIFY);
+	l4d_selfhelp_pounce = CreateConVar("l4d_selfhelp_pounce", "3", "被猎人扑倒时可用的自救道具。0=禁用，1=仅限止痛药或肾上腺素，2=仅限医疗包，3=两类均可。", FCVAR_NOTIFY);
+	l4d_selfhelp_ride = CreateConVar("l4d_selfhelp_ride", "3", "被骑师骑住时可用的自救道具。0=禁用，1=仅限止痛药或肾上腺素，2=仅限医疗包，3=两类均可。", FCVAR_NOTIFY);
+	l4d_selfhelp_pummel = CreateConVar("l4d_selfhelp_pummel", "3", "被大牛捶打时可用的自救道具。0=禁用，1=仅限止痛药或肾上腺素，2=仅限医疗包，3=两类均可。", FCVAR_NOTIFY);
+	l4d_selfhelp_edgegrab = CreateConVar("l4d_selfhelp_edgegrab", "3", "挂边时可用的自救道具。0=禁用，1=仅限止痛药或肾上腺素，2=仅限医疗包，3=两类均可。", FCVAR_NOTIFY);
+	l4d_selfhelp_eachother = CreateConVar("l4d_selfhelp_eachother", "1", "允许倒地的生还者互救。0=禁用，1=启用。", FCVAR_NOTIFY);
+	l4d_selfhelp_pickup = CreateConVar("l4d_selfhelp_pickup", "1", "允许倒地时按住蹲下键拾取附近的物品。0=禁用，1=启用。", FCVAR_NOTIFY);
+	l4d_selfhelp_kill = CreateConVar("l4d_selfhelp_kill", "1", "自救成功时击杀控制自己的特感。0=禁用，1=启用。", FCVAR_NOTIFY);
+	l4d_selfhelp_hintdelay = CreateConVar("l4d_selfhelp_hintdelay", "2", "显示自救提示前的等待时间（秒）。", FCVAR_NOTIFY);
+	l4d_selfhelp_delay = CreateConVar("l4d_selfhelp_delay", "1", "开始接受自救按键前的等待时间（秒）。", FCVAR_NOTIFY);
+	l4d_selfhelp_durtaion = CreateConVar("l4d_selfhelp_durtaion", "3", "完成自救或互救所需的长按时间（秒）。", FCVAR_NOTIFY);
+	l4d_selfhelp_versus = CreateConVar("l4d_selfhelp_versus", "1", "允许在对抗和清道夫模式中自救。0=禁用，1=启用。", FCVAR_NOTIFY);
+
+	g_KitTemp = CreateConVar("l4d_selfhelp_kit_temp", "0", "医疗包自救的回血类型。0=回复实血并清空虚血，1=回复虚血并保留 1 点实血。", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_KitHealth = CreateConVar("l4d_selfhelp_kit_health", "80", "医疗包自救回复的实血或虚血点数（1～100）。", FCVAR_NOTIFY, true, 1.0, true, 100.0);
+	g_PillsHealth = CreateConVar("l4d_selfhelp_pills_health", "50", "止痛药和肾上腺素自救回复的虚血点数（0～100）。另留 1 点实血，设为 0 时不补虚血。", FCVAR_NOTIFY, true, 0.0, true, 100.0);
+
+	AutoExecConfig(true, "l4d_selfhelp");
 	GameCheck();
- 
+
 	HookEvent("player_incapacitated", Event_Incap);
 
 	HookEvent("lunge_pounce", lunge_pounce);
 	HookEvent("pounce_stopped", pounce_stopped);
-	
+
 	HookEvent("tongue_grab", tongue_grab);
 	HookEvent("tongue_release", tongue_release);
 
 	HookEvent("player_ledge_grab", player_ledge_grab);
 
 	HookEvent("round_start", RoundStart);
-  	 
+	HookEvent("round_end", RoundStart);
+	HookEvent("player_bot_replace", Event_Replace);
+	HookEvent("bot_player_replace", Event_Replace);
+	HookEvent("player_death", Event_Death);
+	HookEvent("revive_success", Event_Revived);
+
 	if(L4D2Version)
 	{
 		HookEvent("jockey_ride", jockey_ride);
 		HookEvent("jockey_ride_end", jockey_ride_end);
-		
+
 		HookEvent("charger_pummel_start", charger_pummel_start);
 		HookEvent("charger_pummel_end", charger_pummel_end);
-		 
+
 	}
 
 }
-new GameMode;
 GameCheck()
 {
 	decl String:GameName[16];
 	GetConVarString(FindConVar("mp_gamemode"), GameName, sizeof(GameName));
-	
+
 	if (StrEqual(GameName, "survival", false))
 		GameMode = 3;
 	else if (StrEqual(GameName, "versus", false) || StrEqual(GameName, "teamversus", false) || StrEqual(GameName, "scavenge", false) || StrEqual(GameName, "teamscavenge", false))
@@ -113,25 +114,25 @@ GameCheck()
 	else
 	{
 		GameMode = 0;
- 	}
-	
+	}
+
 	GetGameFolderName(GameName, sizeof(GameName));
 	if (StrEqual(GameName, "left4dead2", false))
 	{
-	 
+
 		L4D2Version=true;
-	}	
+	}
 	else
 	{
-		 
+
 		L4D2Version=false;
 	}
 }
 public OnMapStart()
 {
- 	if(L4D2Version)	PrecacheSound(SOUND_KILL2, true) ;
+	if(L4D2Version)	PrecacheSound(SOUND_KILL2, true) ;
 	else PrecacheSound(SOUND_KILL1, true) ;
-	 
+
 }
 public Action:RoundStart(Handle:event, const String:name[], bool:dontBroadcast)
 {
@@ -147,20 +148,16 @@ public lunge_pounce (Handle:event, const String:name[], bool:dontBroadcast)
 	if (!attacker) return;
 	Attacker[victim] = attacker;
 	IncapType[victim]=INCAP_POUNCE;
-	if(	GetConVarInt(l4d_selfhelp_pounce)>0)
-	{
-		CreateTimer(GetConVarFloat(l4d_selfhelp_delay), WatchPlayer, victim);	
- 		CreateTimer(GetConVarFloat(l4d_selfhelp_hintdelay), AdvertisePills, victim); 
-	}
-	//PrintToChatAll("start prounce"); 
+	QueueHelp(victim);
+	//PrintToChatAll("start prounce");
 }
 public pounce_stopped (Handle:event, const String:name[], bool:dontBroadcast)
 {
-	if(GameMode==2 && GetConVarInt(l4d_selfhelp_versus)==0)return;	
+	if(GameMode==2 && GetConVarInt(l4d_selfhelp_versus)==0)return;
 	new victim = GetClientOfUserId(GetEventInt(event, "victim"));
 	if (!victim) return;
 	Attacker[victim] = 0;
-	//PrintToChatAll("end prounce"); 
+	//PrintToChatAll("end prounce");
 }
   public tongue_grab (Handle:event, const String:name[], bool:dontBroadcast)
 {
@@ -171,11 +168,7 @@ public pounce_stopped (Handle:event, const String:name[], bool:dontBroadcast)
 	if (!attacker) return;
 	Attacker[victim] = attacker;
 	IncapType[victim]=INCAP_GRAB;
-	if(	GetConVarInt(l4d_selfhelp_grab)>0)
-	{
- 		CreateTimer(GetConVarFloat(l4d_selfhelp_delay), WatchPlayer, victim);	
- 		CreateTimer(GetConVarFloat(l4d_selfhelp_hintdelay), AdvertisePills, victim); 
-	}
+	QueueHelp(victim);
 }
 
 public tongue_release (Handle:event, const String:name[], bool:dontBroadcast)
@@ -189,7 +182,7 @@ public tongue_release (Handle:event, const String:name[], bool:dontBroadcast)
 	{
 		Attacker[victim] = 0;
 	}
-	//PrintToChatAll("end grab"); 
+	//PrintToChatAll("end grab");
 
 }
   public jockey_ride (Handle:event, const String:name[], bool:dontBroadcast)
@@ -201,12 +194,8 @@ public tongue_release (Handle:event, const String:name[], bool:dontBroadcast)
 	if (!attacker) return;
 	Attacker[victim] = attacker;
 	IncapType[victim]=INCAP_RIDE;
-	if(	GetConVarInt(l4d_selfhelp_ride)>0)
-	{
- 		CreateTimer(GetConVarFloat(l4d_selfhelp_delay), WatchPlayer, victim);	
- 		CreateTimer(GetConVarFloat(l4d_selfhelp_hintdelay), AdvertisePills, victim); 
-	}
-	//PrintToChatAll("jockey_ride"); 
+	QueueHelp(victim);
+	//PrintToChatAll("jockey_ride");
 }
 
 public jockey_ride_end (Handle:event, const String:name[], bool:dontBroadcast)
@@ -220,7 +209,7 @@ public jockey_ride_end (Handle:event, const String:name[], bool:dontBroadcast)
 	{
 		Attacker[victim] = 0;
 	}
-	//PrintToChatAll("jockey_ride_end"); 
+	//PrintToChatAll("jockey_ride_end");
 
 }
 
@@ -233,12 +222,8 @@ public jockey_ride_end (Handle:event, const String:name[], bool:dontBroadcast)
 	if (!attacker) return;
 	Attacker[victim] = attacker;
 	IncapType[victim]=INCAP_PUMMEL;
-	if(	GetConVarInt(l4d_selfhelp_pummel)>0)
-	{
- 		CreateTimer(GetConVarFloat(l4d_selfhelp_delay), WatchPlayer, victim);	
- 		CreateTimer(GetConVarFloat(l4d_selfhelp_hintdelay), AdvertisePills, victim); 
-	}
-	//PrintToChatAll("charger_pummel_start"); 
+	QueueHelp(victim);
+	//PrintToChatAll("charger_pummel_start");
 }
 
 public charger_pummel_end (Handle:event, const String:name[], bool:dontBroadcast)
@@ -252,61 +237,27 @@ public charger_pummel_end (Handle:event, const String:name[], bool:dontBroadcast
 	{
 		Attacker[victim] = 0;
 	}
-	//PrintToChatAll("charger_pummel_end"); 
+	//PrintToChatAll("charger_pummel_end");
 
 }
- 
+
 public Event_Incap (Handle:event, const String:name[], bool:dontBroadcast)
 {
 	if(GameMode==2 && GetConVarInt(l4d_selfhelp_versus)==0)return;
 	new victim = GetClientOfUserId(GetEventInt(event, "userid"));
+	if (!victim) return;
 	IncapType[victim]=INCAP;
-	if(GetConVarInt(l4d_selfhelp_incap)>0)
-	{
-		CreateTimer(GetConVarFloat(l4d_selfhelp_delay), WatchPlayer, victim);	
- 		CreateTimer(GetConVarFloat(l4d_selfhelp_hintdelay), AdvertisePills, victim); 
-	}
+	QueueHelp(victim);
 }
 public Action:player_ledge_grab(Handle:event, String:event_name[], bool:dontBroadcast)
 {
 	if(GameMode==2 && GetConVarInt(l4d_selfhelp_versus)==0)return;
 	new victim = GetClientOfUserId(GetEventInt(event, "userid"));
+	if (!victim) return;
 	IncapType[victim]=INCAP_EDGEGRAB;
-	if(GetConVarInt(l4d_selfhelp_edgegrab)>0)
-	{
-		CreateTimer(GetConVarFloat(l4d_selfhelp_delay), WatchPlayer, victim);	
- 		CreateTimer(GetConVarFloat(l4d_selfhelp_hintdelay), AdvertisePills, victim); 
- 	}
+	QueueHelp(victim);
 }
 
- 
-public Action:WatchPlayer(Handle:timer, any:client)
-{
- 
- 	if (!client) return;
-	if (!IsClientInGame(client)) return;
-	if (!IsPlayerAlive(client)) return;
-	if (!IsPlayerIncapped(client) && !IsPlayerGrapEdge(client) && Attacker[client]==0 )return;
-	
- 	if(Timers[client]!=INVALID_HANDLE)return;
- 
- 	HelpOhterState[client]=HelpState[client]=STATE_NONE;
-
-	Timers[client]=CreateTimer(1.0/TICKS, PlayerTimer, client, TIMER_REPEAT);
-}
-public Action:AdvertisePills(Handle:timer, any:client)
-{
-	
- 	if (!client) return;
-	if (!IsClientInGame(client)) return;
-	if (!IsPlayerAlive(client)) return;
- 
-	if(CanSelfHelp(client))
-	{
-	    PrintHintText(client, "[提示] 按住 Ctrl 键,使用药物自救.");
-	}
-
-}
 bool:CanSelfHelp(client)
 {
 	new bool:pills=HavePills(client);
@@ -397,66 +348,35 @@ SelfHelpUseSlot(client)
 	return solt;
 }
 
-public Action:PlayerTimer(Handle:timer, any:client)
+public Action PlayerTimer(Handle timer, int userid)
 {
-	new Float:time=GetEngineTime();
-	 
-	if (client==0 )
+	int client = GetClientOfUserId(userid);
+	if (!client || Timers[client] != timer) return Plugin_Stop;
+	if (HelpState[client] == STATE_OK || !NeedsHelp(client))
 	{
-		HelpOhterState[client]=HelpState[client]=STATE_NONE;
-		Timers[client]=INVALID_HANDLE;
- 		return Plugin_Stop;
-	}
-	if(!IsClientInGame(client) || !IsPlayerAlive(client)  ) 
-	{
-		HelpOhterState[client]=HelpState[client]=STATE_NONE;
-		Timers[client]=INVALID_HANDLE;
- 		return Plugin_Stop;
-	}
- 
-	if( !IsPlayerIncapped(client) && !IsPlayerGrapEdge(client) && Attacker[client]==0)
-	{
-	
-		HelpOhterState[client]=HelpState[client]=STATE_NONE;
-		Timers[client]=INVALID_HANDLE;
- 		return Plugin_Stop;
-	}
-	
-	if(!IsPlayerIncapped(client) && !IsPlayerGrapEdge(client) && Attacker[client]!=0)
-	{
- 		if (!IsClientInGame(Attacker[client]) || !IsPlayerAlive(Attacker[client]))
-		{
-			HelpOhterState[client]=HelpState[client]=STATE_NONE;
-			Timers[client]=INVALID_HANDLE;
-			Attacker[client]=0;
- 			return Plugin_Stop;
-		}
-
-	}
-	if(HelpState[client]==STATE_OK )
-	{
- 		HelpOhterState[client]=HelpState[client]=STATE_NONE;
-		Timers[client]=INVALID_HANDLE;
+		Timers[client] = null;
+		ResetProgress(client);
 		return Plugin_Stop;
 	}
- 
+
+	new Float:time=GetEngineTime();
 	new buttons = GetClientButtons(client);
-  
+
 	new haveone=0;
-	new PillSlot = GetPlayerWeaponSlot(client, 4);  
+	new PillSlot = GetPlayerWeaponSlot(client, 4);
 	new KidSlot=GetPlayerWeaponSlot(client, 3);
-	if (PillSlot != -1)  
+	if (PillSlot != -1)
 	{
 		haveone++;
 	}
 	if(KidSlot !=-1)
 	{
 		if(HaveKid(client))haveone++;
- 	}
-	
+	}
+
 	if(haveone>0)
 	{
-		if((buttons & IN_DUCK) ||  (buttons & IN_USE)) 
+		if((buttons & IN_DUCK) ||  (buttons & IN_USE))
 		{
 			if(CanSelfHelp(client))
 			{
@@ -468,7 +388,7 @@ public Action:PlayerTimer(Handle:timer, any:client)
 						SetupProgressBar(client, GetConVarFloat(l4d_selfhelp_durtaion));
 						PrintHintText(client, "[提示] 你正在使用自救功能.");
 					}
-			
+
 				}
 				else
 				{
@@ -484,8 +404,8 @@ public Action:PlayerTimer(Handle:timer, any:client)
 						SelfHelp(client);
 						if(L4D2Version)KillProgressBar(client);
 					}
-				
-				}					
+
+				}
 			}
 			else if(HelpState[client]==STATE_SELFHELP)
 			{
@@ -501,20 +421,20 @@ public Action:PlayerTimer(Handle:timer, any:client)
 				{
 					KillProgressBar(client);
 				}
-				else 
+				else
 				{
 					ShowBar(client, "self help ", 0.0, GetConVarFloat(l4d_selfhelp_durtaion));
 				}
 				HelpState[client]=STATE_NONE;
 			}
-			
+
 		}
-	
+
 	}
 	else if(GetConVarInt(l4d_selfhelp_eachother)>0)
 	{
 
-		if ((buttons & IN_DUCK) ||  (buttons & IN_USE)) 
+		if ((buttons & IN_DUCK) ||  (buttons & IN_USE))
 		{
 
 			new Float:dis=50.0;
@@ -530,7 +450,7 @@ public Action:PlayerTimer(Handle:timer, any:client)
 					if (IsPlayerAlive(target))
 					{
 						if(GetClientTeam(target)==2 && (IsPlayerIncapped(target) || IsPlayerGrapEdge(target)))
-						{ 
+						{
 							GetClientAbsOrigin(target, targetVector);
 							new Float:distance = GetVectorDistance(targetVector, pos);
 							if(distance<dis)
@@ -549,24 +469,24 @@ public Action:PlayerTimer(Handle:timer, any:client)
 				Format(msg, sizeof(msg), "[提示] 你正在帮助 %N 站起来.", other);
 				if(HelpOhterState[client]==STATE_NONE)
 				{
-					if(L4D2Version) 
+					if(L4D2Version)
 					{
 						SetupProgressBar(client, GetConVarFloat(l4d_selfhelp_durtaion));
-						PrintHintText(client, msg);											 
+						PrintHintText(client, msg);
 					}
 					PrintHintText(other, "[提示] %N 正在帮助你站起来.", client);
 					HelpStartTime[client]=time;
 				}
 				HelpOhterState[client]=STATE_SELFHELP;
-			 
+
 				if(!L4D2Version) ShowBar(client, msg, time-HelpStartTime[client], GetConVarFloat(l4d_selfhelp_durtaion));
 
 				if(time-HelpStartTime[client]>GetConVarFloat(l4d_selfhelp_durtaion))
 				{
 					HelpOther(other, client);
 					HelpOhterState[client]=STATE_NONE;
-					if(L4D2Version) KillProgressBar(client);							
- 				}
+					if(L4D2Version) KillProgressBar(client);
+				}
 
 			}
 			else
@@ -577,7 +497,7 @@ public Action:PlayerTimer(Handle:timer, any:client)
 					else ShowBar(client, "help other", 0.0, GetConVarFloat(l4d_selfhelp_durtaion));
 				}
 				HelpOhterState[client]=STATE_NONE;
-			
+
 			}
 		}
 		else
@@ -591,15 +511,15 @@ public Action:PlayerTimer(Handle:timer, any:client)
 
 		}
 	}
- 
-	if ((buttons & IN_DUCK) && GetConVarInt(l4d_selfhelp_pickup)>0 ) 
-	{	
+
+	if ((buttons & IN_DUCK) && GetConVarInt(l4d_selfhelp_pickup)>0 )
+	{
 		new bool:pickup=false;
 		new Float:dis=100.0;
- 		new ent = -1;
-		if (PillSlot == -1)  
+		new ent = -1;
+		if (PillSlot == -1)
 		{
- 			decl Float:targetVector1[3];
+			decl Float:targetVector1[3];
 			decl Float:targetVector2[3];
 			GetClientEyePosition(client, targetVector1);
 			ent=-1;
@@ -610,16 +530,16 @@ public Action:PlayerTimer(Handle:timer, any:client)
 					GetEntPropVector(ent, Prop_Send, "m_vecOrigin", targetVector2);
 					if(GetVectorDistance(targetVector1  , targetVector2)<dis)
 					{
-					 
+
 						CheatCommand(client, "give", "pain_pills", "");
 						RemoveEdict(ent);
 						pickup=true;
 						PrintHintText(client,"[提示] 你找到了止痛药.");
-					
+
 						break;
 					}
 				}
- 			}
+			}
 			if(!pickup)
 			{
 				ent = -1;
@@ -630,22 +550,22 @@ public Action:PlayerTimer(Handle:timer, any:client)
 						GetEntPropVector(ent, Prop_Send, "m_vecOrigin", targetVector2);
 						if(GetVectorDistance(targetVector1  , targetVector2)<dis)
 						{
-						 
+
 							CheatCommand(client, "give", "adrenaline", "");
 							RemoveEdict(ent);
 							pickup=true;
 							PrintHintText(client,"[提示] 你找到了肾上腺素.");
-							
+
 							break;
 						}
 					}
- 				}
+				}
 
 			}
 		}
- 		if (KidSlot == -1 && !pickup)  
+		if (KidSlot == -1 && !pickup)
 		{
- 			decl Float:targetVector1[3];
+			decl Float:targetVector1[3];
 			decl Float:targetVector2[3];
 			GetClientEyePosition(client, targetVector1);
 			ent = -1;
@@ -656,7 +576,7 @@ public Action:PlayerTimer(Handle:timer, any:client)
 					GetEntPropVector(ent, Prop_Send, "m_vecOrigin", targetVector2);
 					if(GetVectorDistance(targetVector1  , targetVector2)<dis)
 					{
-						 
+
 						CheatCommand(client, "give", "first_aid_kit", "");
 						RemoveEdict(ent);
 						pickup=true;
@@ -664,11 +584,11 @@ public Action:PlayerTimer(Handle:timer, any:client)
 						break;
 					}
 				}
- 			}
+			}
 		}
- 		if (GetPlayerWeaponSlot(client, 1)==-1 && !pickup)  
+		if (GetPlayerWeaponSlot(client, 1)==-1 && !pickup)
 		{
- 			decl Float:targetVector1[3];
+			decl Float:targetVector1[3];
 			decl Float:targetVector2[3];
 			GetClientEyePosition(client, targetVector1);
 			ent = -1;
@@ -679,32 +599,32 @@ public Action:PlayerTimer(Handle:timer, any:client)
 					GetEntPropVector(ent, Prop_Send, "m_vecOrigin", targetVector2);
 					if(GetVectorDistance(targetVector1  , targetVector2)<dis)
 					{
- 						CheatCommand(client, "give", "pistol", "");
+						CheatCommand(client, "give", "pistol", "");
 						RemoveEdict(ent);
 						pickup=true;
 						PrintHintText(client,"[提示] 你找到了手枪.");
 						break;
 					}
 				}
- 			}
+			}
 		}
 	}
- 	return Plugin_Continue;
+	return Plugin_Continue;
 }
 
 SelfHelp(client)
 {
- 	 
- 	if (!IsClientInGame(client) || !IsPlayerAlive(client) )
+
+	if (!IsClientInGame(client) || !IsPlayerAlive(client) )
 	{
 		return;
-	} 
-	if( !IsPlayerIncapped(client) && !IsPlayerGrapEdge(client) && Attacker[client]==0) 
+	}
+	if( !IsPlayerIncapped(client) && !IsPlayerGrapEdge(client) && Attacker[client]==0)
 	{
 		return;
-	} 
+	}
 	new bool:pills=HavePills(client);
- 
+
 	new bool:adrenaline=HaveAdrenaline(client);
 	new slot=SelfHelpUseSlot(client);
 	if(slot!=-1)
@@ -716,12 +636,11 @@ SelfHelp(client)
 			RemovePlayerItem(client, weaponslot);
 
 			ReviveClientWithPills(client);
-			
 
 			HelpState[client]=STATE_OK;
-			
-			if(adrenaline)	PrintToChatAll("\x04★ \x05%N \x01使用了 \x04肾上腺素 \x01自救.", client);  
-			if(pills)	PrintToChatAll("\x04★ \x05%N \x01使用了 \x04止痛药 \x01自救.", client); 	
+
+			if(adrenaline)	PrintToChatAll("\x04★ \x05%N \x01使用了 \x04肾上腺素 \x01自救.", client);
+			if(pills)	PrintToChatAll("\x04★ \x05%N \x01使用了 \x04止痛药 \x01自救.", client);
 			//EmitSoundToClient(client, "player/items/pain_pills/pills_use_1.wav"); // add some sound
 
 		}
@@ -729,16 +648,16 @@ SelfHelp(client)
 		{
 			if(GetConVarInt(l4d_selfhelp_kill)>0) KillAttack(client);
 			RemovePlayerItem(client, weaponslot);
-			 
-			ReviveClientWithKid(client);
-			
+
+			ReviveClientWithKit(client);
+
 			HelpState[client]=STATE_OK;
-			PrintToChatAll("\x04★★ \x05%N \x01使用了 \x04医疗包 \x01自救.", client); 
-	 
+			PrintToChatAll("\x04★★ \x05%N \x01使用了 \x04医疗包 \x01自救.", client);
+
 			//EmitSoundToClient(client, "player/items/pain_pills/pills_use_1.wav"); // add some sound
 		}
 	}
-	else 
+	else
 	{
 		PrintHintText(client, "自救失败");
 		HelpState[client]=STATE_FAILED;
@@ -746,65 +665,47 @@ SelfHelp(client)
  }
  HelpOther(client, helper)
 {
- 	 
- 	if (!IsClientInGame(client) || !IsPlayerAlive(client) )
+
+	if (!IsClientInGame(client) || !IsPlayerAlive(client) )
 	{
 		return;
-	} 
-	if( !IsPlayerIncapped(client) && !IsPlayerGrapEdge(client) && Attacker[client]==0) 
+	}
+	if( !IsPlayerIncapped(client) && !IsPlayerGrapEdge(client) && Attacker[client]==0)
 	{
 		return;
-	} 
+	}
 	new propincapcounter = FindSendPropInfo("CTerrorPlayer", "m_currentReviveCount");
 	new count = GetEntData(client, propincapcounter, 1);
 
 	count++;
 	if (count > g_hMaxReviveCount.IntValue)
 		count = g_hMaxReviveCount.IntValue;
-		
+
 	CheatCommand(client, "give", "health", "");
-		
+
 	SetEntData(client, propincapcounter, count, 1);
-		
-	new Handle:revivehealth = FindConVar("pain_pills_health_value");  
-	
+
+	new Handle:revivehealth = FindConVar("pain_pills_health_value");
+
 	new temphpoffset = FindSendPropInfo("CTerrorPlayer","m_healthBuffer");
 	SetEntDataFloat(client, temphpoffset, GetConVarFloat(revivehealth), true);
 	SetEntityHealth(client, 1);
-	PrintToChatAll("\x04★★★ \x05%N \x01使用倒地\x04互救\x01,帮助 \x05%N \x01站了起来.", helper, client);  
+	PrintToChatAll("\x04★★★ \x05%N \x01使用倒地\x04互救\x01,帮助 \x05%N \x01站了起来.", helper, client);
 	SetPlayerStatus(client);//判断玩家是否是黑白.
-}
-ReviveClientWithKid(client)
-{
- 
-	new propincapcounter = FindSendPropInfo("CTerrorPlayer", "m_currentReviveCount");
- 
-	CheatCommand(client, "give", "health", "");
-		
-	SetEntData(client, propincapcounter, 0, 1);
-		
-	new Handle:revivehealth = FindConVar("first_aid_heal_percent"); 
-	new temphpoffset = FindSendPropInfo("CTerrorPlayer","m_healthBuffer");
-	SetEntDataFloat(client, temphpoffset, GetConVarFloat(revivehealth)*100.0, true);
-	SetEntityHealth(client, 1);
-	//SetPlayerStatus(client);//判断玩家是否是黑白.
 }
 ReviveClientWithPills(client)
 {
- 
+
 	new propincapcounter = FindSendPropInfo("CTerrorPlayer", "m_currentReviveCount");
 	new count = GetEntData(client, propincapcounter, 1);
 	count++;
 	if (count > g_hMaxReviveCount.IntValue)
 		count = g_hMaxReviveCount.IntValue;
 	CheatCommand(client, "give", "health", "");
-	
+
 	SetEntData(client, propincapcounter, count, 1);
-	
-	new Handle:revivehealth = FindConVar("pain_pills_health_value");  
-	new temphpoffset = FindSendPropInfo("CTerrorPlayer","m_healthBuffer");
-	SetEntDataFloat(client, temphpoffset, GetConVarFloat(revivehealth), true);
-	SetEntityHealth(client, 1);
+
+	SetSelfHelpTempHealth(client, g_PillsHealth.IntValue);
 	SetPlayerStatus(client);//判断玩家是否是黑白.
 }
 //已黑白的设置黑白界面.
@@ -813,7 +714,7 @@ void SetPlayerStatus(int client)
 	if(GetEntProp(client, Prop_Send, "m_currentReviveCount") >= g_hMaxReviveCount.IntValue)
 		SetEntProp(client, Prop_Send, "m_bIsOnThirdStrike", 1);//设置黑白界面.
 }
- 
+
 KillAttack(client)
 {
 	new a=Attacker[client];
@@ -821,39 +722,39 @@ KillAttack(client)
 	{
 		if(IsClientInGame(a) && GetClientTeam(a)==3 &&  IsPlayerAlive(a))
 		{
-			ForcePlayerSuicide(a);		
-			if(L4D2Version)	EmitSoundToAll(SOUND_KILL2, client); 
-			else EmitSoundToAll(SOUND_KILL1, client); 
+			ForcePlayerSuicide(a);
+			if(L4D2Version)	EmitSoundToAll(SOUND_KILL2, client);
+			else EmitSoundToAll(SOUND_KILL1, client);
 		}
 	}
 }
 
 new String:Gauge1[2] = "-";
 new String:Gauge3[2] = "#";
-ShowBar(client, String:msg[], Float:pos, Float:max)	 
+ShowBar(client, String:msg[], Float:pos, Float:max)
 {
 	new i ;
 	new String:ChargeBar[100];
 	Format(ChargeBar, sizeof(ChargeBar), "");
- 
+
 	new Float:GaugeNum = pos/max*100;
 	if(GaugeNum > 100.0)
 		GaugeNum = 100.0;
 	if(GaugeNum<0.0)
 		GaugeNum = 0.0;
- 	for(i=0; i<100; i++)
+	for(i=0; i<100; i++)
 		ChargeBar[i] = Gauge1[0];
 	new p=RoundFloat( GaugeNum);
-	 
-	if(p>=0 && p<100)ChargeBar[p] = Gauge3[0]; 
- 	/* Display gauge */
+
+	if(p>=0 && p<100)ChargeBar[p] = Gauge3[0];
+	/* Display gauge */
 	PrintCenterText(client, "%s  %3.0f %\n<< %s >>", msg, GaugeNum, ChargeBar);
 }
 bool:HaveKid(client)
 {
 	decl String:weapon[32];
 	new KidSlot=GetPlayerWeaponSlot(client, 3);
- 
+
 	if(KidSlot !=-1)
 	{
 		GetEdictClassname(KidSlot, weapon, 32);
@@ -861,14 +762,14 @@ bool:HaveKid(client)
 		{
 			return true;
 		}
- 	}
+	}
 	return false;
 }
 bool:HavePills(client)
 {
 	decl String:weapon[32];
 	new KidSlot=GetPlayerWeaponSlot(client, 4);
- 
+
 	if(KidSlot !=-1)
 	{
 		GetEdictClassname(KidSlot, weapon, 32);
@@ -876,14 +777,14 @@ bool:HavePills(client)
 		{
 			return true;
 		}
- 	}
+	}
 	return false;
 }
 bool:HaveAdrenaline(client)
 {
 	decl String:weapon[32];
 	new KidSlot=GetPlayerWeaponSlot(client, 4);
- 
+
 	if(KidSlot !=-1)
 	{
 		GetEdictClassname(KidSlot, weapon, 32);
@@ -891,12 +792,10 @@ bool:HaveAdrenaline(client)
 		{
 			return true;
 		}
- 	}
+	}
 	return false;
 }
 
-
- 
 stock CheatCommand(client, String:command[], String:parameter1[], String:parameter2[])
 {
 	new userflags = GetUserFlagBits(client);
@@ -908,31 +807,15 @@ stock CheatCommand(client, String:command[], String:parameter1[], String:paramet
 	SetUserFlagBits(client, userflags);
 }
 
-
 bool:IsPlayerIncapped(client)
 {
 	if (GetEntProp(client, Prop_Send, "m_isIncapacitated", 1)) return true;
- 	return false;
+	return false;
 }
 bool:IsPlayerGrapEdge(client)
 {
- 	if (GetEntProp(client, Prop_Send, "m_isHangingFromLedge", 1))return true;
+	if (GetEntProp(client, Prop_Send, "m_isHangingFromLedge", 1))return true;
 	return false;
-}
-reset()
-{
-	for (new x = 0; x < MAXPLAYERS+1; x++)
-	{
- 			HelpOhterState[x]=HelpState[x]=STATE_NONE;
-			Attacker[x]=0;
-			HelpStartTime[x]=0.0;
-			if(Timers[x]!=INVALID_HANDLE)
-			{
-				KillTimer(Timers[x]);
-			 
-			}
-			Timers[x]=INVALID_HANDLE;
-	}
 }
 stock SetupProgressBar(client, Float:time)
 {
