@@ -1,4 +1,4 @@
-# L4D2 双奖池抽奖 v0.9.4 · 服主手册
+# L4D2 立牌的惊喜 v1.1.1 · 服主手册
 
 这个 SourceMod 插件提供两套独立奖池。普通池有 **40 项**，包括武器、物资、队伍效果和惩罚。优先池有 **18 项**，包括空奖、个人或全队效果、生成特殊感染者以及踢出房间。抽到的奖项会实际改变游戏状态，测试命令也会结算奖品。
 
@@ -14,33 +14,39 @@
 <a id="setup"></a>
 ## 安装与首次开服
 
-服务器需要可用的 **SourceMod、SDKTools、SDKHooks 和 Left 4 DHooks**，包括匹配服务器版本的运行插件和 gamedata。请另行安装商店中的 Left 4 DHooks 独立包。
+服务器需要可用的 **SourceMod、SDKTools、SDKHooks 和 Left 4 DHooks**，包括匹配服务器版本的运行插件和 gamedata。安装包里的 Left 4 DHooks `include/` 是编译用头文件，部署时仍需要 Left 4 DHooks 运行环境。
 
 | 文件或目录 | 相对于服务器的安装位置 |
 | --- | --- |
-| `l4d2_dual_draw.smx` | `left4dead2/addons/sourcemod/plugins/` |
-| 四份 `draw_*.cfg` | `left4dead2/cfg/sourcemod/` |
-| 可选的 `l4d2_dual_draw.sp` | `left4dead2/addons/sourcemod/scripting/` |
-| Left 4 DHooks 头文件（仅自行编译时需要） | 取自独立包的 `left4dead2/addons/sourcemod/scripting/include/` |
+| `l4d2_supers_surprised_draw.smx` | `left4dead2/addons/sourcemod/plugins/` |
+| 七份 `draw_*.cfg` | `left4dead2/cfg/sourcemod/` |
+| 可选的 `l4d2_supers_surprised_draw.sp` | `left4dead2/addons/sourcemod/scripting/` |
+| 可选的 Left 4 DHooks 编译头文件 | 使用包内 `left4dead2/addons/sourcemod/include/`，编译时同时提供 SourceMod 标准 include |
 
-1. 首次安装可合并包内 `left4dead2/`。已有服先备份并保留自己的 CFG，替换 SMX 即可。插件加载时生成缺失文件，并向已有的三个数值 CFG 追加缺失 Cvar。
-2. 启服或在服务器控制台执行 `sm plugins load l4d2_dual_draw`。已运行旧版并替换 SMX 时可执行 `sm plugins reload l4d2_dual_draw`。重载会重置当前章节的内存余额。
-3. 用 `sm plugins list` 确认加载。初始配置执行完毕时，控制台会输出 `[Dual Draw] CFG loaded`，包含名单条目数以及两个奖池的总权重。
-4. 让站立的真人生还者用 `!ldw` 查看普通次数。首次实测可以只启用确定效果的奖项，做法见[配置示例](#examples)。
+1. 安装包内 `left4dead2/` 下的 SMX 和七份 CFG。请先核对名单文件。
+2. 启服或在服务器控制台执行 `sm plugins load l4d2_supers_surprised_draw`。以后更新同名 SMX 时可执行 `sm plugins reload l4d2_supers_surprised_draw`。重载会重置当前章节的内存余额。
+3. 用 `sm plugins list` 确认加载。初始配置执行完毕时，控制台会输出 `[立牌的惊喜] CFG loaded`，包含名单条目数以及两个奖池的总权重。
+4. 让存活的真人生还者用 `!ldw` 查看普通次数。首次实测可以只启用确定效果的奖项，做法见[配置示例](#examples)。
 
 | 文件 | 负责什么 |
 | --- | --- |
-| `draw_settings.cfg` | 总开关、次数、冷却、敌怪触发条件和奖品参数 |
+| `draw_settings.cfg` | 总开关、次数、安全门、爆炸物及通用奖品参数 |
+| `draw_jerk.cfg` | 打胶、队友回血、贞操锁与炸膛 |
+| `draw_boss.cfg` | Tank / Witch 击杀抽奖和生成间隔 |
+| `draw_others.cfg` | 临时优先名单随机人数 |
 | `draw_priority.cfg` | 优先奖池权重 |
 | `draw_normal.cfg` | 普通奖池权重 |
 | `draw_priority_memberlist.cfg` | 长期优先名单 |
 
 每次配置加载按上表顺序执行。手动改完 CFG 后，在**服务器控制台**执行对应文件即可生效，无需重载 SMX。
 
-已有服务器会继续读取原 CFG 中的值。要采用随包默认值，可按本手册的表格核对和修改自己的 CFG。优先名单文件随包提供空白模板，已有名单请沿用。
+名单文件保留本项目已有条目。六份数值 CFG 提供所有 Cvar 的初始值。每个设置单独写一行，停用奖项请把权重改为 0。缺少数值文件或必要设置时，插件会在加载时报错并指出缺失项。
 
 ```text
 exec sourcemod/draw_settings.cfg
+exec sourcemod/draw_jerk.cfg
+exec sourcemod/draw_boss.cfg
+exec sourcemod/draw_others.cfg
 exec sourcemod/draw_priority.cfg
 exec sourcemod/draw_normal.cfg
 exec sourcemod/draw_priority_memberlist.cfg
@@ -53,8 +59,9 @@ exec sourcemod/draw_priority_memberlist.cfg
 | --- | --- | --- |
 | `!ldw` | `sm_ldw` | 真人查看余额、打开普通抽奖菜单。选择抽奖后自动刷新菜单，可手动关闭 |
 | `!draw` | `sm_draw` | 真人消耗 1 次机会直接抽普通奖 |
-| `!drawnrm` | `sm_drawnrm` | 游客命令，免费实际抽一次普通奖 |
-| `!drawpro` | `sm_drawpro` | 游客命令，免费抽一次优先奖，照常公示及发放固定赠送 |
+| `!drawnrm` | `sm_drawnrm` | 通用管理员 `b` 权限，免费实际抽一次普通奖 |
+| `!drawpro` | `sm_drawpro` | 通用管理员 `b` 权限，免费抽一次优先奖，照常公示及发放固定赠送 |
+| `!lock` | `sm_lock` | 在线真人可切换自己的贞操锁，聊天框向全体播报 |
 | `!jerk off` | `sm_jerk off` | 游客命令，直接开始个人打胶倒计时，无需抽奖或消耗次数 |
 | `!proadd STEAM_x:x:xxx` | `sm_proadd STEAM_x:x:xxx` | 通用管理员 `b` 权限，立即添加运行名单 |
 | `!drawadm` | `sm_drawadm` | 管理员 `b` 权限，打开抽奖管理菜单 |
@@ -62,11 +69,15 @@ exec sourcemod/draw_priority_memberlist.cfg
 | 服务器控制台 | `draw_priority_add STEAM_x:x:xxx` | 添加一个运行名单成员，可写进名单 CFG |
 | 服务器控制台 | `draw_priority_clear` | 清空文件或手动命令维护的运行名单，临时随机名单由 `!proaddrnd` 和回合生命周期管理 |
 
-手动抽奖及游客测试效果要求**存活且站立的真人生还者**。旁观者、死者和倒地者可保有普通余额，恢复资格后再消费。游客测试和 Boss 击杀抽奖不消耗余额。手动普通池总权重为 0 时不扣次数，奖品同步执行失败会退回这次机会。已送入队列的 Tank/Witch 生成奖项随后失败时，聊天会提示生成失败。
+**倒地的真人生还者也能抽奖和打胶**，包括普通菜单、直接抽奖、管理员测试、管理员直接选奖以及击杀奖励。旁观、死亡或挂边时保留余额，恢复资格后再消费。角色能否立即使用领到的道具取决于游戏状态。管理员测试和 Boss 击杀抽奖不消耗余额。手动普通池总权重为 0 时不扣次数，奖品同步执行失败会退回这次机会。已送入队列的 Tank/Witch 生成奖项随后失败时，聊天会提示生成失败。
 
 普通余额按 Steam2 ID 存在内存中。每章首次进入默认领 **3 次**，中途首次加入也能领。同一地图章节内死亡、切队、失败重开、断线重连都保留余额。过关换图、服务器重启或重载插件会清空旧余额。
 
-每次成功选出优先奖项，所有在线且可读取 SteamID 的真人各获普通次数，默认 **1 次**。包括抽奖者、死者和旁观者，抽到空奖也发放。P15 另外赠送默认 **3 次**，因此默认合计每人 **4 次**。普通奖通过聊天公示，优先奖另有屏幕提示。
+每次成功选出优先奖项，所有在线且可读取 SteamID 的真人各获普通次数，默认 **1 次**。包括抽奖者、死者和旁观者，抽到空奖也发放。P15 另外赠送默认 **3 次**，因此默认合计每人 **4 次**。普通奖通过聊天公示，优先奖另有屏幕提示。聊天统一使用 **[立牌的惊喜]** 前缀。
+
+### 屏幕播报
+
+优先抽奖结果、临时名单重抽和打胶倒地或死亡提示共用优先抽奖的提示框，按触发顺序播放。优先抽奖和名单每条占用 3 秒，打胶倒地或死亡每条占用 5 秒，并同步显示在屏幕正中。聊天、发奖和实际效果即时结算。换图、开始新回合或关闭插件会清理待播消息。
 
 <a id="admin-menu"></a>
 ## 管理员抽奖菜单
@@ -79,14 +90,31 @@ exec sourcemod/draw_priority_memberlist.cfg
 | 优先奖池 | 给操作的管理员本人结算指定 P 奖项，照常公示并发放全员普通次数 |
 | 普通权重 | 只把所选 N 奖项的运行权重设为 0 |
 | 优先权重 | 只把所选 P 奖项的运行权重设为 0 |
-| 读取默认cfg权重 | 重新读取服务器上实际保存的两份奖池 CFG。缺少的条目取源码默认权重，两份读取均成功才应用 |
+| 读取默认cfg权重 | 重新读取服务器上实际保存的两份奖池 CFG。两份文件的权重完整且读取成功才应用，失败保留运行权重 |
+| 临时优先名单管理 | 查看、添加或删除本局的临时优先成员 |
+| 一般优先名单管理 | 查看一般名单，菜单添加和删除会同步到 `draw_priority_memberlist.cfg` |
+| 贞操锁管理 | 切换模块总开关，查看每位在线真人的佩戴状态，点击单人切换或选择全员戴上、全员摘下 |
 
-直接选择奖品需要正在进行的章节，且管理员是存活、站立的生还者。权重归零只影响运行中的随机抽取，无需编辑文件，换图或重新执行奖池 CFG 会读取磁盘中的值。重读权重只处理奖池 Cvar 的直接赋值行，允许带引号的整数，读取失败会保留当时的权重。
+菜单里的总开关修改运行中的 `draw_lock_enable`。要在换图后保持设置，请修改 `draw_jerk.cfg`。
+
+直接选择奖品需要正在进行的章节，管理员须为存活且未挂边的生还者，倒地也可操作。权重归零只影响运行中的随机抽取，无需编辑文件，换图或重新执行奖池 CFG 会读取磁盘中的值。重读权重只处理奖池 Cvar 的直接赋值行，允许带引号的整数，读取失败会保留当时的权重。
 
 <a id="triggers"></a>
 ## 优先名单与自动抽奖
 
-### 名单
+### 名单管理
+
+从 `!drawadm` 进入任一名单。两个子菜单的操作相同。
+
+| 操作 | 候选人与结果 |
+| --- | --- |
+| 查看 | 列出当前名单，在线显示「名字 (SteamID2)」，离线显示「离线 (SteamID2)」 |
+| 添加 | 列出能读取 SteamID2 且尚未进入该名单的在线真人。选中一人立即添加，刷新后可继续选择 |
+| 删除 | 列出该名单的全部成员，可按 SteamID2 移除离线账号。同一名单内重复的该 ID 会一起移除 |
+
+一般名单和临时名单可重叠。移出其中一份后，另一份仍能提供资格。一般名单菜单编辑要求 CFG 可写，每行一条命令。保存失败时原运行名单继续生效。临时名单只在本局有效，提前手动编辑后会跳过本局自动补选，管理员仍可用 `!proaddrnd` 重新抽取。
+
+### 一般优先名单
 
 长期名单写在 `draw_priority_memberlist.cfg` 中，按服务器实际返回的 Steam2 ID 填写。代码按完整字符串匹配，`STEAM_0:…` 和 `STEAM_1:…` 需要分别核对。
 
@@ -98,7 +126,7 @@ draw_priority_add "STEAM_1:1:23456789"
 
 将示例替换成真实账号。再次执行文件时，首行会清理旧运行名单，再读入文件里的成员。因此 `!proadd` 加入的人如需跨重载或换图保留，应写回文件。
 
-每局还有一份**临时优先名单**。开始走出安全区域时或配置就绪后的 10 秒补选，默认从能读取 SteamID 的在线真人中随机选最多 3 人，和长期名单合并生效。`!proaddrnd` 用当前人数设置重抽，下一局临时名单重置。
+每局还有一份**临时优先名单**。开始走出安全区域时或配置就绪后的 10 秒补选，默认从能读取 SteamID 的在线真人中随机选最多 3 人，和长期名单合并生效。`!proaddrnd` 按当前人数设置替换整份临时名单，下一局重置。自动选人和管理员重抽都会在聊天框逐人公示名字与 SteamID2，HUD 每页显示最多 3 人的名字。手动重抽人数为 0 时清空本局临时名单并公示。
 
 ### 安全门与爆炸物
 
@@ -107,12 +135,12 @@ draw_priority_add "STEAM_1:1:23456789"
 
 ### 击杀 Tank 或 Witch
 
-两种敌怪各有一套独立设置，**默认关闭**。符合武器筛选的最后一击须归属真人生还者，归属不明、环境击杀和奖项清场不计。发奖对象从存活且站立的真人生还者中选择，多人模式每人各抽一次。抽到 N36 或触发击杀优先池均无需名单资格，优先奖仍发全员固定赠送。
+随包配置中 Tank 击杀随机选最多 4 人抽普通池，Witch 击杀者抽优先池。符合武器筛选的最后一击须归属真人生还者，归属不明、环境击杀和奖项清场不计。发奖对象从存活且未挂边的真人生还者中选择，包含倒地者，多人模式每人各抽一次。抽到 N36 或触发击杀优先池均无需名单资格，优先奖仍发全员固定赠送。
 
 <a id="pools"></a>
 ## 完整奖池与权重
 
-单项概率 = **该项权重 ÷ 本奖池所有权重之和**。两池独立，每次抽一个奖项。权重使用非负整数，`0` 排除该项，全池为 `0` 时暂停该池。随包每项权重都是 `10`，因此优先池单项约 **5.56%**，普通池约 **2.50%**。
+单项概率 = **该项权重 ÷ 本奖池所有权重之和**。两池独立，每次抽一个奖项。权重使用非负整数，`0` 排除该项，全池为 `0` 时暂停该池。随包普通池总权重 415，N39 为 15、N40 为 20。优先池总权重 160，P05、P06、P16、P18 为 5。其余均为 10。
 
 ### 优先奖池 · 18 项
 
@@ -122,20 +150,20 @@ draw_priority_add "STEAM_1:1:23456789"
 | P02 | 个人中毒 | `draw_priority_weight_drug` | 10 | 本人视角侧倾、晃动，默认 30 秒。 |
 | P03 | 冰冻炸弹 | `draw_priority_weight_freeze_bomb` | 10 | 当事人携带炸弹，默认 8 秒后冻结 200 范围内存活生还者，默认冻结 15 秒。 |
 | P04 | 定时炸弹 | `draw_priority_weight_time_bomb` | 10 | 当事人携带炸弹，默认 8 秒后对 200 范围内生还者和敌怪造成比例伤害。 |
-| P05 | 生成Tank | `draw_priority_weight_tank` | 10 | 将 Tank 生成请求加入队列，位置取抽奖者当时的位置。 |
-| P06 | 生成Witch | `draw_priority_weight_witch` | 10 | 将 Witch 生成请求加入队列，位置取抽奖者当时的位置。 |
+| P05 | 生成Tank | `draw_priority_weight_tank` | 5 | 将 Tank 生成请求加入队列，位置取抽奖者当时的位置。 |
+| P06 | 生成Witch | `draw_priority_weight_witch` | 5 | 将 Witch 生成请求加入队列，位置取抽奖者当时的位置。 |
 | P07 | 个人低重力 | `draw_priority_weight_moon` | 10 | 本人重力倍率默认 0.1，持续 180 秒。 |
 | P08 | 个人高重力 | `draw_priority_weight_heavy` | 10 | 本人重力倍率默认 3，在死亡、转队或回合清理等时机解除。 |
 | P09 | 个人处死 | `draw_priority_weight_kill` | 10 | 处死抽奖者。 |
 | P10 | 个人加血 | `draw_priority_weight_heal` | 10 | 随机增加 1～99 实血，受角色最大实血限制。 |
 | P11 | 个人扣血 | `draw_priority_weight_hurt` | 10 | 随机扣除 1～99 实血，至少保留 1 实血。 |
 | P12 | 个人缴械 | `draw_priority_weight_disarm` | 10 | 移除本人武器、投掷物和随身道具。 |
-| P13 | 打胶 | `draw_priority_weight_jerk` | 10 | 本人开始打胶倒计时，完成后结算自身扣血及范围效果。 |
+| P13 | 打胶 | `draw_priority_weight_jerk` | 10 | 本人开始打胶倒计时，完成后结算自身扣血、队友回血及其他范围效果。 |
 | P14 | 全员虚血 | `draw_priority_weight_temp_health_all` | 10 | 站立生还者含 BOT，默认变为 1 实血＋99 虚血，可选附加黑白。 |
 | P15 | 全员加次数 | `draw_priority_weight_normal_credits_all` | 10 | 全体在线真人默认额外获 3 次普通机会，与固定赠送叠加。 |
-| P16 | 全员打胶 | `draw_priority_weight_jerk_all` | 10 | 所有存活生还者含 BOT、倒地者，各自启动一次打胶。 |
+| P16 | 全员打胶 | `draw_priority_weight_jerk_all` | 5 | 所有存活生还者含 BOT、倒地者，各自启动一次打胶。 |
 | P17 | 踢出房间 | `draw_priority_weight_kick` | 10 | 踢出抽中者，允许立即重新加入，同章节余额仍保留。 |
-| P18 | 随机黑白 | `draw_priority_weight_black_white` | 10 | 从存活真人生还者中随机选择，默认最多选 3 人施加最后一命黑白。 |
+| P18 | 随机黑白 | `draw_priority_weight_black_white` | 5 | 从存活真人生还者中随机选择，默认最多选 3 人施加最后一命黑白。 |
 
 ### 普通奖池 · 40 项
 
@@ -179,13 +207,13 @@ draw_priority_add "STEAM_1:1:23456789"
 | N36 | 进行一次优先抽奖 | `draw_normal_weight_priority_draw` | 10 | 立即无名单资格要求地实际抽一次优先奖，照常发全员固定赠送。 |
 | N37 | 个人低重力 | `draw_normal_weight_moon` | 10 | 本人限时低重力，与 P07 共用倍率和时长。 |
 | N38 | 个人高重力 | `draw_normal_weight_heavy` | 10 | 本人高重力，与 P08 共用倍率。 |
-| N39 | 补齐子弹 | `draw_normal_weight_refill_ammo` | 10 | 补齐枪械弹匣与主武器备弹。 |
-| N40 | 兴奋效果 | `draw_normal_weight_adrenaline_effect` | 10 | 立即获得肾上腺素效果，默认 15 秒，不发物品或增加虚血。 |
+| N39 | 补齐子弹 | `draw_normal_weight_refill_ammo` | 15 | 补齐枪械弹匣与主武器备弹。 |
+| N40 | 兴奋效果 | `draw_normal_weight_adrenaline_effect` | 20 | 立即获得肾上腺素效果，默认 15 秒，不发物品或增加虚血。 |
 
 <a id="cvars"></a>
 ## 全部设置与特殊取值
 
-下表是 v0.9.4 随包 `draw_settings.cfg` 的实际默认值。秒数和倍率在支持小数的项目可填写小数。距离使用游戏坐标单位。带开关的字段一般是 `0` 关闭、`1` 开启，下面单独说明其他取值。
+下表列出 v1.1.1 各模块参数。秒数和倍率在支持小数的项目可填写小数。距离使用游戏坐标单位。带开关的字段一般是 `0` 关闭、`1` 开启，下面单独说明其他取值。
 
 ### 总开关、次数与冷却
 
@@ -199,7 +227,7 @@ draw_priority_add "STEAM_1:1:23456789"
 | `draw_priority_random_member_count` | 3 | 每局临时优先人数，`-2` 全体候选、`-1` 从 1 至总人数随机、`0` 关闭、正整数为最多选几人 |
 | `draw_debug_enable` | 0 | 开启后写入触发诊断日志 |
 
-所有冷却的 `0` 都表示无冷却。测试命令默认对游客开放，`draw_test_cooldown_seconds` 和 `draw_jerk_test_cooldown_seconds` 可限制使用频率。
+所有冷却的 `0` 都表示无冷却。抽奖测试需要管理员 `b` 权限，游客可使用 `!jerk off`。`draw_test_cooldown_seconds` 和 `draw_jerk_test_cooldown_seconds` 可限制使用频率。
 
 ### 安全门与爆炸物
 
@@ -239,6 +267,25 @@ draw_priority_add "STEAM_1:1:23456789"
 
 打胶和炸弹倒计时都在聊天播报。再次抽中同一类炸弹会取消该炸弹。死亡、断线或回合清理会结束对应计时。
 
+### 贞操锁与炸膛
+
+配置写在 `draw_jerk.cfg`。用 `!ldw` 查看佩戴状态，用 `!lock` 自由戴上或摘下。管理员自动佩戴与本局分发名单合并生效。每局自动分发或 `!proaddrnd` 重抽时同时分发贞操锁。修改分发人数后重抽生效。
+
+个人和管理员手动设置以最后一次操作为准，按 Steam2 ID 保留到本回合结束，优先于管理员自动佩戴和名单重抽。关闭模块会立即停止炸膛扣血，撤下并清空相关屏幕播报，停用相关聊天公示，不影响普通打胶。关停期间 `!lock` 仅向本人提示。重新开启后本回合的手动选择仍有效，已停止的扣血不会恢复。
+
+| Cvar | 默认 | 作用 |
+| --- | --- | --- |
+| `draw_lock_enable` | 1 | 贞操锁模块总开关，0 关闭，1 开启 |
+| `draw_lock_admin_enable` | 1 | SourceMod 管理员自动佩戴。关闭后仍可通过名单佩戴 |
+| `draw_lock_random_member_count` | -3 | -3 跟随临时优先名单及其手动增删，-2 全体，-1 随机人数，0 停止名单分发，正数指定随机人数上限。独立抽选时自动佩戴者不占名额 |
+| `draw_lock_success_percent` | 1 | 成功率，整数 0～100，0 必失败，100 必炸膛 |
+| `draw_lock_burst_damage_hp` | 2 | 每秒额外扣血量，0 关闭持续扣血 |
+| `draw_lock_burst_duration_seconds` | 10 | 持续整数秒数，0 关闭持续扣血 |
+
+佩戴者无法获得他人打胶的治疗，免疫他人打胶的踉跄与击退。胆汁仍由原开关控制。所有打胶入口在倒计时结束时判定，失败不扣血、不计次数、不产生范围效果。成功时正常结算并触发炸膛，聊天立即播报，提示框和中心文字排队播报 5 秒。
+
+炸膛从 1 秒后开始独立扣血，先扣实血，再按打胶虚血倍率折算，倒地后扣倒地血。持续扣血不增加打胶次数。再次炸膛刷新持续时间。角色交接沿用 `draw_countdown_keep_on_idle`，死亡或回合清理结束持续扣血。
+
 ### 打胶
 
 | Cvar | 默认 | 含义 |
@@ -260,7 +307,20 @@ draw_priority_add "STEAM_1:1:23456789"
 
 扣光实血且还有虚血会尝试倒地，总血量耗尽会处死。纯虚血角色用于保活的 1 点实血按虚血状态判断。触发次数处死时优先处死。再次开始打胶会刷新当事人的倒计时，本局次数在效果完成时累计。P16 会给每名存活生还者分别运行相同结算。Witch 使用临时绿色标记表示胆汁，原生胆汁的引怪行为适用于有对应游戏接口的感染者。踉跄击退模拟煤气罐爆炸。生还者、特感和 Tank 会沿远离中心的方向踉跄，额外推力随距离减弱，普感和 Witch 则使用游戏的踉跄判定。击退与范围伤害分别结算。
 
-打胶直接造成倒地或处死时，聊天框立即播报，屏幕中央每条固定显示 5 秒。多条同时触发时，中央提示按顺序播放。
+倒地时打胶扣除倒地血量，扣光会死亡。已经倒地时达到倒地次数门槛也会正常扣血。打胶导致倒地或死亡时，聊天立即公示，轮到这条消息时，优先抽奖提示框与中心文字同时播报。
+
+### 打胶给队友回血
+
+N35、P13、P16 和 `!jerk off` 共用以下设置。倒计时结束时以本人位置为中心，给范围内其他存活且未挂边的队友回血。站立队友先补实血，再根据剩余空间补虚血。倒地队友只补倒地血量，保持倒地状态。P16 每名完成者独立结算，一人可收到多名队友的治疗。
+
+| Cvar | 默认 | 含义 |
+| --- | --- | --- |
+| `draw_jerk_team_heal_enable` | 1 | 打胶完成时治疗周围队友，0关闭，1开启 |
+| `draw_jerk_team_heal_radius` | 200 | 队友治疗半径，独立于胆汁、击退和伤害 |
+| `draw_jerk_team_heal_real_hp` | 10 | 站立队友恢复实血，0关闭实血治疗 |
+| `draw_jerk_team_heal_temp_hp` | 10 | 站立队友额外恢复虚血，0关闭虚血治疗 |
+| `draw_jerk_team_heal_bots_enable` | 1 | 队友治疗包含BOT，0仅真人，1含BOT |
+| `draw_jerk_team_heal_incap_hp` | 50 | 倒地队友恢复倒地血量，0关闭，不自动扶起 |
 
 ### 黑白、重力、加扣血和物资
 
@@ -284,12 +344,12 @@ draw_priority_add "STEAM_1:1:23456789"
 
 ### Tank/Witch 击杀与召唤
 
-| Tank Cvar | Witch Cvar | 默认 | 含义 |
+| Tank Cvar | Witch Cvar | 随包 Tank / Witch | 含义 |
 | --- | --- | --- | --- |
-| `draw_tank_kill_pool` | `draw_witch_kill_pool` | 0 | `0` 关闭、`1` 普通奖池、`2` 优先奖池 |
-| `draw_tank_kill_weapon_mode` | `draw_witch_kill_weapon_mode` | 3 | `1` 枪械、`2` 近战、`3` 两者。榴弹发射器计为枪械，电锯计为近战 |
-| `draw_tank_kill_recipient_mode` | `draw_witch_kill_recipient_mode` | 1 | `1` 最后一击者、`2` 随机人数、`3` 全体合资格生还者 |
-| `draw_tank_kill_random_count` | `draw_witch_kill_random_count` | 1 | 仅目标模式 `2` 使用。以可选人数为上限，不重复选人 |
+| `draw_tank_kill_pool` | `draw_witch_kill_pool` | 1 / 2 | `0` 关闭、`1` 普通奖池、`2` 优先奖池 |
+| `draw_tank_kill_weapon_mode` | `draw_witch_kill_weapon_mode` | 3 / 3 | `1` 枪械、`2` 近战、`3` 两者。榴弹发射器计为枪械，电锯计为近战 |
+| `draw_tank_kill_recipient_mode` | `draw_witch_kill_recipient_mode` | 2 / 1 | `1` 最后一击者、`2` 随机人数、`3` 全体合资格生还者 |
+| `draw_tank_kill_random_count` | `draw_witch_kill_random_count` | 4 / 1 | 仅目标模式 `2` 使用。以可选人数为上限，不重复选人 |
 
 | 生成 Cvar | 默认（秒） | 含义 |
 | --- | --- | --- |
@@ -300,9 +360,9 @@ draw_priority_add "STEAM_1:1:23456789"
 <a id="examples"></a>
 ## 实用配置示例
 
-**第一次验服。** 将普通池其它权重设为 `0`，只保留 `draw_normal_weight_rifle_ak47 "10"`，执行普通池 CFG。用 `!ldw` 抽一次应得到 ak，普通余额扣 1。也可以用 `!drawnrm` 测试效果而保留余额。结束后恢复自己想要的权重。
+**第一次验服。** 将普通池其它权重设为 `0`，只保留 `draw_normal_weight_rifle_ak47 "10"`，执行普通池 CFG。用 `!ldw` 抽一次应得到 ak，普通余额扣 1。管理员也可以用 `!drawnrm` 测试效果而保留余额。结束后恢复自己想要的权重。
 
-**让近战击杀 Tank 给最后一击者抽一次优先奖。** 写入 `draw_settings.cfg` 并执行它。若希望随机选两名生还者，把 `draw_tank_kill_recipient_mode` 改为 `2`，`draw_tank_kill_random_count` 改为 `2`。
+**让近战击杀 Tank 给最后一击者抽一次优先奖。** 写入 `draw_boss.cfg` 并执行它。若希望随机选两名生还者，把 `draw_tank_kill_recipient_mode` 改为 `2`，`draw_tank_kill_random_count` 改为 `2`。
 
 ```cfg
 draw_tank_kill_pool "2"
@@ -325,13 +385,13 @@ draw_tank_kill_random_count "1"
 | Tank/Witch 最后一击未发奖 | 检查相应奖池、武器模式、发奖对象模式 和发奖时的角色状态。`[TankDraw]` 中 `finisher=1` 是枪械、`2` 是近战、`0` 是未识别 |
 | 我修改了 CFG，值却没生效 | 确认修改的是正在运行的服务器目录。用 `exec sourcemod/对应文件.cfg` 重新执行，再用 `sm_cvar 参数名` 查询 |
 | 聊天提示或抽奖菜单重复 | 检查是否重复加载旧抽奖插件，或同时加载了独立爆炸提示插件 |
-| 换图后余额少了，或名单成员不见了 | 余额按章节重置，手动添加名单只在内存。长期名单写回 `draw_priority_memberlist.cfg` |
+| 换图后余额少了，或名单成员不见了 | 余额按章节重置。`!proadd` 只改内存，一般名单菜单会写回 `draw_priority_memberlist.cfg` |
 
 ### 从旧配置迁移
 
 启动时会迁移 `draw_settings.cfg` 中直接写入的旧 Cvar 名称。原值会带到新键，如果同文件同时存在新旧键，以新键为准。原文件备份在同目录的 `draw_settings.cfg.pre-0.9.3.bak`（有同名备份时追加编号）。长行或写入失败时，插件会记录报错并停止加载，请检查配置目录的写权限或手动改名后重试。
 
-其他文件或管理脚本使用旧名时，可按下表更新。`draw_hud_seconds` 已删除，优先抽奖 HUD 依旧即时显示。奖池权重的键、N/P 编号和名单命令可继续沿用。
+其他文件或管理脚本使用旧名时，可按下表更新。`draw_hud_seconds` 已删除，优先抽奖 HUD 按队列显示。奖池权重的键、N/P 编号和名单命令可继续沿用。
 
 <details>
 <summary>旧 Cvar 对照表</summary>

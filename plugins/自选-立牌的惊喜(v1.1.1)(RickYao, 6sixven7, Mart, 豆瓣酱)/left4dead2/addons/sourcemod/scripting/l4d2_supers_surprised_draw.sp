@@ -5,7 +5,7 @@
 #include <sdkhooks>
 #include <left4dhooks>
 
-/* 双奖池抽奖
+/* 立牌的惊喜
  * 玩法参考 L4D2_Lucky_Drawv、Rick Yao 的 L4D2 Tank Draw、
  * 豆瓣酱な的 l4d2_saferoomdoor、Mart 的 l4d_explosion_announcer 1.0.7。
  * Explosion Announcer 来源：https://forums.alliedmods.net/showthread.php?t=328006
@@ -14,13 +14,16 @@
  * 普通次数按 Steam2 ID 在内存保存；每次地图开始清空，失败重开保留。
  * 不验证配置名单格式、不去重、不做进服优先身份缓存。
  */
-#define VERSION "0.9.4"
+#define VERSION "1.1.1"
+#define CHAT_TAG "[立牌的惊喜] "
+#define MEMBER_CFG "cfg/sourcemod/draw_priority_memberlist.cfg"
+#define MEMBER_BACKUP MEMBER_CFG ... ".edit.bak"
 #define ENTITY_LIMIT 2049
 #define P_COUNT 18
 #define N_COUNT 40
 
 public Plugin myinfo = {
-    name = "L4D2 Dual Draw", author = "Custom integration; see source references",
+    name = "立牌的惊喜", author = "Custom integration; see source references",
     description = "CFG Steam2 priority automatic draw and public manual draw",
     version = VERSION, url = ""
 };
@@ -150,7 +153,6 @@ char g_NNames[40][80] = {
     "兴奋效果"
 };
 
-static const char g_ExplosionDefaults[8][] = {"1", "1", "1", "1", "1", "1", "1", "1"};
 #define INFECTED_TEAM 3
 #define TANK_CLASS 8
 #define BOSS_TANK 0
@@ -176,7 +178,11 @@ ConVar g_DoorCooldown, g_NormalCooldown, g_TestCooldown, g_Debug, g_DoorProgress
 float g_LastDoor[MAXPLAYERS+1], g_LastNormal[MAXPLAYERS+1], g_LastTest[MAXPLAYERS+1];
 ConVar g_ExplosionCooldown, g_ExplosionType[8];
 ConVar g_PWeight[P_COUNT], g_NWeight[N_COUNT];
-ArrayList g_PriorityIDs, g_ConfigVars;
+ArrayList g_PriorityIDs;
+StringMap g_InitialValues;
+static const char g_NumericConfigs[][] = {
+    "draw_settings", "draw_jerk", "draw_boss", "draw_others", "draw_priority", "draw_normal"
+};
 StringMap g_Credits, g_Claimed, g_Doors;
 StringMap g_DoorHintShown;
 ArrayList g_DoorSignals;
@@ -199,11 +205,38 @@ char g_Models[8][96] = {
 char g_ExplosionKeys[8][32] = {"gascan", "fuelbarrel", "propane", "oxygen", "barricade", "gaspump", "fireworks", "oildrum"};
 char g_ExplosionNames[8][48] = {"引燃汽油桶", "打爆白色大油桶", "打爆煤气罐", "打爆氧气瓶", "引燃路障油桶", "打爆汽油泵", "点燃烟花盒", "打爆爆炸大油桶"};
 
-ConVar CV(const char[] key, const char[] value, const char[] description, float min = 0.0, float max = 1000000.0)
+// CreateConVar requires an initial string. Read it from the same CFG that SourceMod executes.
+void LoadInitialValues()
 {
-    ConVar cvar = CreateConVar(key, value, description, FCVAR_NONE, true, min, true, max);
-    g_ConfigVars.Push(view_as<int>(cvar));
-    return cvar;
+    g_InitialValues = new StringMap();
+    char path[PLATFORM_MAX_PATH], line[2048], key[128], value[64];
+    for (int i = 0; i < sizeof(g_NumericConfigs); i++)
+    {
+        Format(path, sizeof(path), "cfg/sourcemod/%s.cfg", g_NumericConfigs[i]);
+        File file = OpenFile(path, "r");
+        if (file == null) SetFailState("Cannot read %s", path);
+        while (file.ReadLine(line, sizeof(line)))
+        {
+            CleanDrawCfgLine(line);
+            if (!line[0] || StrContains(line, "//") == 0) continue;
+            int offset = BreakString(line, key, sizeof(key));
+            if (offset < 0) continue;
+            ToLowerDrawKey(key);
+            if (StrContains(key, "draw_") != 0) continue;
+            value[0] = 0;
+            BreakString(line[offset], value, sizeof(value));
+            if (value[0]) g_InitialValues.SetString(key, value);
+        }
+        delete file;
+    }
+}
+
+ConVar CV(const char[] key, const char[] description, float min = 0.0, float max = 1000000.0)
+{
+    char value[64];
+    if (!g_InitialValues.GetString(key, value, sizeof(value)))
+        SetFailState("Missing Cvar %s in cfg/sourcemod/draw_*.cfg", key);
+    return CreateConVar(key, value, description, FCVAR_NONE, true, min, true, max);
 }
 
 // ===== Countdown and prize effects =====
@@ -214,20 +247,35 @@ enum DrawCountdown
     Countdown_Jerk,
     Countdown_Bomb,
     Countdown_Freeze,
+    Countdown_Burst,
     Countdown_Count
 };
 
-static const char g_CountdownNames[][] = {"打胶", "定时炸弹", "冰冻炸弹"};
+static const char g_CountdownNames[][] = {"打胶", "定时炸弹", "冰冻炸弹", "炸膛扣血"};
 Handle g_Countdown[MAXPLAYERS+1][Countdown_Count];
 float g_CountdownEnd[MAXPLAYERS+1][Countdown_Count];
 char g_JerkOwner[MAXPLAYERS+1][64];
 StringMap g_JerkRoundCount;
+StringMap g_LockOverrides;
+ConVar g_LockEnable, g_LockAdmins, g_LockCount, g_LockChance, g_BurstDamage, g_BurstDuration;
+ArrayList g_RoundLocks;
+bool g_SyncLocks, g_LocksPicked;
+int g_BurstTicks[MAXPLAYERS+1], g_BurstHP[MAXPLAYERS+1];
 static const float JERK_HUD_SECONDS = 5.0;
 static const float JERK_HUD_REFRESH_SECONDS = 0.5;
 static const float JERK_BLAST_PUSH_SPEED = 250.0;
-ArrayList g_JerkHudQueue;
-Handle g_JerkHudRefresh, g_JerkHudExpiry;
-char g_JerkHudMessage[256];
+enum struct DrawNotice
+{
+    char message[256];
+    bool center;
+    bool lockNotice;
+}
+ArrayList g_HudQueue;
+DrawNotice g_ActiveNotice;
+Handle g_HudExpiry, g_CenterRefresh;
+ConVar g_JerkHealEnable, g_JerkHealRadius, g_JerkHealHP, g_JerkHealTempHP;
+ConVar g_JerkHealBots, g_JerkHealIncapHP;
+ConVar g_IncapMaxHealth;
 ConVar g_BombEdge, g_BombCarrier, g_KeepCountdown, g_BileEnemies, g_ShoveSurvivors, g_ShoveEnemies;
 ConVar g_JerkBileRadius, g_JerkEnemyPercent, g_JerkTempRatio, g_JerkIncapCount, g_JerkDeathCount;
 ConVar g_TempBlackWhite, g_BlackWhiteCount, g_AdrenalineSeconds;
@@ -235,28 +283,44 @@ ConVar g_TempBlackWhite, g_BlackWhiteCount, g_AdrenalineSeconds;
 void RegisterEffectSettings()
 {
     g_JerkRoundCount = new StringMap();
-    g_JerkHudQueue = new ArrayList(ByteCountToCells(sizeof(g_JerkHudMessage)));
-    g_BombEdge = CV("draw_priority_time_bomb_edge_damage_percent", "0", "定时炸弹边缘伤害，占最大实血的百分比，可超过100");
-    g_BombCarrier = CV("draw_priority_time_bomb_carrier_mode", "1", "携带者：0强制处死，1强制倒地，2按中心伤害自然结算", 0.0, 2.0);
-    g_KeepCountdown = CV("draw_countdown_keep_on_idle", "0", "闲置与接管交接：0取消，1跟随角色继续", 0.0, 1.0);
-    g_JerkBileRadius = CV("draw_jerk_bile_stagger_radius", "100", "打胶胆汁与击退半径，游戏距离单位", 0.0, 10000.0);
-    g_BileEnemies = CV("draw_jerk_bile_infected_enable", "1", "打胶胆汁作用于感染者", 0.0, 1.0);
-    g_ShoveSurvivors = CV("draw_jerk_stagger_survivors_enable", "1", "对周围生还者施加煤气罐爆炸式踉跄击退", 0.0, 1.0);
-    g_ShoveEnemies = CV("draw_jerk_stagger_infected_enable", "1", "对周围感染者施加煤气罐爆炸式踉跄击退", 0.0, 1.0);
-    g_JerkEnemyPercent = CV("draw_jerk_infected_damage_percent", "50", "打胶对特感、Tank、Witch的百分比伤害，普感固定秒杀");
-    g_JerkTempRatio = CV("draw_jerk_temp_damage_ratio", "2", "剩余扣血折算成虚血扣除量的倍率", 0.0, 100.0);
-    g_JerkIncapCount = CV("draw_jerk_round_incap_count", "5", "单局完成打胶达到此次数时强制倒地一次，0关闭");
-    g_JerkDeathCount = CV("draw_jerk_round_death_count", "8", "单局完成打胶达到此次数时处死，0关闭");
-    g_TempBlackWhite = CV("draw_priority_all_temp_health_black_white_enable", "0", "全员指定虚血附加强制黑白", 0.0, 1.0);
-    g_BlackWhiteCount = CV("draw_priority_black_white_count", "3", "随机黑白人数，-1随机人数，-2全体", -2.0, float(MAXPLAYERS));
-    g_AdrenalineSeconds = CV("draw_normal_adrenaline_effect_seconds", "15", "直接肾上腺素持续秒数，不增加虚血", 0.1, 300.0);
+    g_RoundLocks = new ArrayList(ByteCountToCells(64));
+    g_LockOverrides = new StringMap();
+    g_LockEnable = CV("draw_lock_enable", "贞操锁总开关，关闭时停用佩戴、炸膛和相关公示", 0.0, 1.0);
+    g_LockEnable.AddChangeHook(LockEnableChanged);
+    g_LockAdmins = CV("draw_lock_admin_enable", "SourceMod 管理员自动佩戴贞操锁，0关闭自动佩戴", 0.0, 1.0);
+    g_LockCount = CV("draw_lock_random_member_count", "贞操锁分发：-3同步临时优先名单，-2全体，-1随机人数，0不分发，正数为人数上限", -3.0, float(MAXPLAYERS));
+    g_LockChance = CV("draw_lock_success_percent", "佩戴者打胶成功并炸膛的百分概率，0必失败，100必成功", 0.0, 100.0);
+    g_BurstDamage = CV("draw_lock_burst_damage_hp", "炸膛每秒额外扣血，沿用打胶虚血倍率，0关闭持续伤害", 0.0, 1000000.0);
+    g_BurstDuration = CV("draw_lock_burst_duration_seconds", "炸膛持续整数秒数，0关闭持续伤害，重复炸膛刷新", 0.0, 3600.0);
+    g_HudQueue = new ArrayList(sizeof(DrawNotice));
+    g_IncapMaxHealth = FindConVar("survivor_incap_health");
+    g_JerkHealEnable = CV("draw_jerk_team_heal_enable", "打胶完成时治疗周围队友，0关闭，1开启", 0.0, 1.0);
+    g_JerkHealRadius = CV("draw_jerk_team_heal_radius", "队友治疗半径，独立于胆汁、击退和伤害", 0.0, 10000.0);
+    g_JerkHealHP = CV("draw_jerk_team_heal_real_hp", "站立队友恢复实血，0关闭实血治疗");
+    g_JerkHealTempHP = CV("draw_jerk_team_heal_temp_hp", "站立队友额外恢复虚血，0关闭虚血治疗");
+    g_JerkHealBots = CV("draw_jerk_team_heal_bots_enable", "队友治疗包含BOT，0仅真人，1含BOT", 0.0, 1.0);
+    g_JerkHealIncapHP = CV("draw_jerk_team_heal_incap_hp", "倒地队友恢复倒地血量，0关闭，不自动扶起");
+    g_BombEdge = CV("draw_priority_time_bomb_edge_damage_percent", "定时炸弹边缘伤害，占最大实血的百分比，可超过100");
+    g_BombCarrier = CV("draw_priority_time_bomb_carrier_mode", "携带者：0强制处死，1强制倒地，2按中心伤害自然结算", 0.0, 2.0);
+    g_KeepCountdown = CV("draw_countdown_keep_on_idle", "闲置与接管交接：0取消，1跟随角色继续", 0.0, 1.0);
+    g_JerkBileRadius = CV("draw_jerk_bile_stagger_radius", "打胶胆汁与击退半径，游戏距离单位", 0.0, 10000.0);
+    g_BileEnemies = CV("draw_jerk_bile_infected_enable", "打胶胆汁作用于感染者", 0.0, 1.0);
+    g_ShoveSurvivors = CV("draw_jerk_stagger_survivors_enable", "对周围生还者施加煤气罐爆炸式踉跄击退", 0.0, 1.0);
+    g_ShoveEnemies = CV("draw_jerk_stagger_infected_enable", "对周围感染者施加煤气罐爆炸式踉跄击退", 0.0, 1.0);
+    g_JerkEnemyPercent = CV("draw_jerk_infected_damage_percent", "打胶对特感、Tank、Witch的百分比伤害，普感固定秒杀");
+    g_JerkTempRatio = CV("draw_jerk_temp_damage_ratio", "剩余扣血折算成虚血扣除量的倍率", 0.0, 100.0);
+    g_JerkIncapCount = CV("draw_jerk_round_incap_count", "单局完成打胶达到此次数时强制倒地一次，0关闭");
+    g_JerkDeathCount = CV("draw_jerk_round_death_count", "单局完成打胶达到此次数时处死，0关闭");
+    g_TempBlackWhite = CV("draw_priority_all_temp_health_black_white_enable", "全员指定虚血附加强制黑白", 0.0, 1.0);
+    g_BlackWhiteCount = CV("draw_priority_black_white_count", "随机黑白人数，-1随机人数，-2全体", -2.0, float(MAXPLAYERS));
+    g_AdrenalineSeconds = CV("draw_normal_adrenaline_effect_seconds", "直接肾上腺素持续秒数，不增加虚血", 0.1, 300.0);
 }
 
 void ArmCountdown(int client, DrawCountdown kind)
 {
     float remaining = g_CountdownEnd[client][kind] - GetGameTime();
     float delay = remaining > 1.0 ? 1.0 : (remaining < 0.01 ? 0.01 : remaining);
-    g_Countdown[client][kind] = CreateTimer(delay, CountdownTick, GetClientUserId(client) * 4 + view_as<int>(kind), TIMER_FLAG_NO_MAPCHANGE);
+    g_Countdown[client][kind] = CreateTimer(delay, CountdownTick, GetClientUserId(client) * view_as<int>(Countdown_Count) + view_as<int>(kind), TIMER_FLAG_NO_MAPCHANGE);
 }
 
 void StartCountdown(int client, DrawCountdown kind, float seconds)
@@ -264,7 +328,7 @@ void StartCountdown(int client, DrawCountdown kind, float seconds)
     delete g_Countdown[client][kind];
     g_CountdownEnd[client][kind] = GetGameTime() + seconds;
     ArmCountdown(client, kind);
-    PrintToChatAll("[%s] %N：%.1f 秒后结算。", g_CountdownNames[kind], client, seconds);
+    PrintToChatAll(CHAT_TAG ... "%s · %N：%.1f 秒后结算。", g_CountdownNames[kind], client, seconds);
 }
 
 void ClearCountdowns(int client)
@@ -286,34 +350,41 @@ public void EventCountdownReplace(Event event, const char[] name, bool dontBroad
         delete g_Countdown[from][kind];
         if (!g_KeepCountdown.BoolValue || to <= 0)
         {
-            PrintToChatAll("[%s] %N 的倒计时因角色交接取消。", g_CountdownNames[kind], from);
+            PrintToChatAll(CHAT_TAG ... "%s · %N 的倒计时因角色交接取消。", g_CountdownNames[kind], from);
             continue;
         }
         delete g_Countdown[to][kind];
         g_CountdownEnd[to][kind] = g_CountdownEnd[from][kind];
         if (kind == Countdown_Jerk)
             strcopy(g_JerkOwner[to], sizeof(g_JerkOwner[]), g_JerkOwner[from]);
+        if (kind == Countdown_Burst)
+        {
+            g_BurstTicks[to] = g_BurstTicks[from];
+            g_BurstHP[to] = g_BurstHP[from];
+        }
         ArmCountdown(to, kind);
     }
 }
 
 public Action CountdownTick(Handle timer, int payload)
 {
-    int client = GetClientOfUserId(payload / 4);
-    DrawCountdown kind = view_as<DrawCountdown>(payload % 4);
+    int client = GetClientOfUserId(payload / view_as<int>(Countdown_Count));
+    DrawCountdown kind = view_as<DrawCountdown>(payload % view_as<int>(Countdown_Count));
     if (client <= 0 || g_Countdown[client][kind] != timer) return Plugin_Stop;
     g_Countdown[client][kind] = null;
     if (!AliveSurvivor(client) || !g_Enable.BoolValue || g_ChapterClosing) return Plugin_Stop;
     float remaining = g_CountdownEnd[client][kind] - GetGameTime();
     if (remaining > 0.01)
     {
-        PrintToChatAll("[%s] %N：%.1f 秒后结算。", g_CountdownNames[kind], client, remaining);
+        if (kind != Countdown_Burst)
+            PrintToChatAll(CHAT_TAG ... "%s · %N：%.1f 秒后结算。", g_CountdownNames[kind], client, remaining);
         ArmCountdown(client, kind);
         return Plugin_Stop;
     }
     switch (kind)
     {
         case Countdown_Jerk: CompleteJerk(client);
+        case Countdown_Burst: BurstTick(client);
         case Countdown_Bomb: ExplodeDamageBomb(client);
         case Countdown_Freeze: ExplodeFreezeBomb(client);
     }
@@ -326,19 +397,25 @@ void ToggleBomb(int client, bool freeze)
     if (g_Countdown[client][kind] != null)
     {
         delete g_Countdown[client][kind];
-        PrintToChatAll("[%s] %N 的倒计时已取消。", g_CountdownNames[kind], client);
+        PrintToChatAll(CHAT_TAG ... "%s · %N 的倒计时已取消。", g_CountdownNames[kind], client);
         return;
     }
     StartCountdown(client, kind, freeze ? g_FreezeCountdown.FloatValue : g_BombCountdown.FloatValue);
     Cheat(client, "give", "adrenaline");
 }
 
-bool StartJerk(int client, bool all = false)
+int JerkPlayer(int client)
 {
-    if (all ? !AliveSurvivor(client) : !Standing(client)) return false;
     int owner = client;
     if (IsFakeClient(client) && HasEntProp(client, Prop_Send, "m_humanSpectatorUserID"))
         owner = GetClientOfUserId(GetEntProp(client, Prop_Send, "m_humanSpectatorUserID"));
+    return owner;
+}
+
+bool StartJerk(int client)
+{
+    if (!AliveSurvivor(client)) return false;
+    int owner = JerkPlayer(client);
     if (!Auth(owner, g_JerkOwner[client], sizeof(g_JerkOwner[])))
         Format(g_JerkOwner[client], sizeof(g_JerkOwner[]), "bot:%d", GetClientUserId(client));
     StartCountdown(client, Countdown_Jerk, g_JerkDelay.FloatValue);
@@ -394,7 +471,7 @@ void ExplodeFreezeBomb(int client)
 {
     float origin[3], position[3];
     GetClientAbsOrigin(client, origin);
-    PrintToChatAll("[冰冻炸弹] %N 已引爆！", client);
+    PrintToChatAll(CHAT_TAG ... "冰冻炸弹 · %N 已引爆！", client);
     for (int target = 1; target <= MaxClients; target++)
     {
         if (!AliveSurvivor(target)) continue;
@@ -408,7 +485,7 @@ void ExplodeDamageBomb(int client)
     float origin[3], position[3];
     GetClientAbsOrigin(client, origin);
     float radius = g_BombRadius.FloatValue, center = g_BombDamage.FloatValue, edge = g_BombEdge.FloatValue;
-    PrintToChatAll("[定时炸弹] %N 已引爆！", client);
+    PrintToChatAll(CHAT_TAG ... "定时炸弹 · %N 已引爆！", client);
     switch (g_BombCarrier.IntValue)
     {
         case 0: ForcePlayerSuicide(client);
@@ -428,47 +505,58 @@ void ExplodeDamageBomb(int client)
     AffectInfectedEntities("witch", origin, true, client);
 }
 
-void ShowNextJerkHud()
+// Queue only rendered text. Rewards and penalties are settled immediately.
+void QueueDrawNotice(const char[] message, bool center = false, bool lockNotice = false)
 {
-    g_JerkHudQueue.GetString(0, g_JerkHudMessage, sizeof(g_JerkHudMessage));
-    g_JerkHudQueue.Erase(0);
-    PrintCenterTextAll("%s", g_JerkHudMessage);
-    g_JerkHudExpiry = CreateTimer(JERK_HUD_SECONDS, ExpireJerkHud, _, TIMER_FLAG_NO_MAPCHANGE);
+    if (lockNotice && !LocksEnabled()) return;
+    DrawNotice notice;
+    strcopy(notice.message, sizeof(notice.message), message);
+    notice.center = center;
+    notice.lockNotice = lockNotice;
+    g_HudQueue.PushArray(notice);
+    if (g_HudExpiry == null) ShowNextNotice();
 }
 
-void QueueJerkHud(const char[] message)
+void ShowNextNotice()
 {
-    g_JerkHudQueue.PushString(message);
-    if (g_JerkHudRefresh != null) return;
-
-    ShowNextJerkHud();
-    g_JerkHudRefresh = CreateTimer(JERK_HUD_REFRESH_SECONDS, RefreshJerkHud, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+    g_HudQueue.GetArray(0, g_ActiveNotice);
+    g_HudQueue.Erase(0);
+    PrintHintTextToAll("%s", g_ActiveNotice.message);
+    if (g_ActiveNotice.center)
+    {
+        PrintCenterTextAll("%s", g_ActiveNotice.message);
+        g_CenterRefresh = CreateTimer(JERK_HUD_REFRESH_SECONDS, RefreshCenterNotice, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+    }
+    float duration = g_ActiveNotice.center ? JERK_HUD_SECONDS : 3.0;
+    g_HudExpiry = CreateTimer(duration, ExpireDrawNotice, _, TIMER_FLAG_NO_MAPCHANGE);
 }
 
-public Action RefreshJerkHud(Handle timer)
+public Action RefreshCenterNotice(Handle timer)
 {
-    // Center text has a client-side timeout. Keep it visible until the expiry timer fires.
-    PrintCenterTextAll("%s", g_JerkHudMessage);
+    PrintCenterTextAll("%s", g_ActiveNotice.message);
     return Plugin_Continue;
 }
 
-public Action ExpireJerkHud(Handle timer)
+void ClearCenterNotice()
 {
-    g_JerkHudExpiry = null;
-    if (g_JerkHudQueue.Length > 0) ShowNextJerkHud();
-    else ClearJerkHud();
+    if (g_CenterRefresh == null) return;
+    delete g_CenterRefresh;
+    PrintCenterTextAll(" ");
+}
+
+public Action ExpireDrawNotice(Handle timer)
+{
+    g_HudExpiry = null;
+    ClearCenterNotice();
+    if (g_HudQueue.Length > 0) ShowNextNotice();
     return Plugin_Stop;
 }
 
-void ClearJerkHud()
+void ClearDrawNotices()
 {
-    delete g_JerkHudExpiry;
-    if (g_JerkHudRefresh != null)
-    {
-        delete g_JerkHudRefresh;
-        PrintCenterTextAll(" ");
-    }
-    if (g_JerkHudQueue != null) g_JerkHudQueue.Clear();
+    delete g_HudExpiry;
+    ClearCenterNotice();
+    if (g_HudQueue != null) g_HudQueue.Clear();
 }
 
 void JerkPenalty(int client)
@@ -478,13 +566,20 @@ void JerkPenalty(int client)
     g_JerkRoundCount.SetValue(g_JerkOwner[client], ++count);
     int deathCount = g_JerkDeathCount.IntValue, incapCount = g_JerkIncapCount.IntValue;
     bool die = deathCount > 0 && count >= deathCount;
-    bool incap = incapCount > 0 && count == incapCount;
-    int real = GetClientHealth(client), cost = g_JerkDamage.IntValue;
-    float temporary = L4D_GetTempHealth(client);
+    ApplyJerkCost(client, g_JerkDamage.IntValue, die, incapCount > 0 && count == incapCount, false);
+}
+
+// Only the original successful action updates g_JerkRoundCount. Burst ticks use the same HP conversion.
+void ApplyJerkCost(int client, int cost, bool die, bool forceIncap, bool burst)
+{
+    int real = GetClientHealth(client);
+    bool wasStanding = Standing(client);
+    bool incap = wasStanding && forceIncap;
+    float temporary = wasStanding ? L4D_GetTempHealth(client) : 0.0;
     if (!die && cost > 0)
     {
         // The engine keeps one real HP when a standing survivor only has temporary health.
-        int availableReal = Standing(client) && real == 1 && temporary > 0.0 ? 0 : real;
+        int availableReal = wasStanding && real == 1 && temporary > 0.0 ? 0 : real;
         int realPaid = cost < availableReal ? cost : availableReal;
         int remainingReal = availableReal - realPaid;
         float remainingTemp = temporary - float(cost - realPaid) * g_JerkTempRatio.FloatValue;
@@ -493,22 +588,74 @@ void JerkPenalty(int client)
         if (!die && !incap)
         {
             SetEntityHealth(client, remainingReal > 0 ? remainingReal : 1);
-            L4D_SetTempHealth(client, remainingTemp > 0.0 ? remainingTemp : 0.0);
+            if (wasStanding) L4D_SetTempHealth(client, remainingTemp > 0.0 ? remainingTemp : 0.0);
         }
         temporary = remainingTemp > 0.0 ? remainingTemp : 0.0;
     }
-    bool wasStanding = Standing(client);
     if (die) ForcePlayerSuicide(client);
     else if (incap) ForceDrawIncap(client, temporary);
     char message[256];
-    if (!IsPlayerAlive(client)) Format(message, sizeof(message), "%N，把自己冲噶了、真是zako！", client);
+    if (!IsPlayerAlive(client))
+        Format(message, sizeof(message), burst ? "%N，炸膛持续扣血致死！" : "%N，把自己冲噶了、真是zako！", client);
     else if (wasStanding && GetEntProp(client, Prop_Send, "m_isIncapacitated"))
-        Format(message, sizeof(message), "%N，把自己冲倒了、杂鱼", client);
-    if (message[0])
+        Format(message, sizeof(message), burst ? "%N，炸膛持续扣血倒地！" : "%N，把自己冲倒了、杂鱼", client);
+    if (message[0] && (!burst || LocksEnabled()))
     {
-        PrintToChatAll("%s", message);
-        QueueJerkHud(message);
+        PrintToChatAll(CHAT_TAG ... "%s", message);
+        QueueDrawNotice(message, true, burst);
     }
+}
+
+void StartBurst(int client)
+{
+    delete g_Countdown[client][Countdown_Burst];
+    if (!LocksEnabled()) return;
+    g_BurstHP[client] = g_BurstDamage.IntValue;
+    g_BurstTicks[client] = g_BurstDuration.IntValue;
+    if (!AliveSurvivor(client) || g_BurstHP[client] <= 0 || g_BurstTicks[client] <= 0) return;
+    g_CountdownEnd[client][Countdown_Burst] = GetGameTime() + 1.0;
+    ArmCountdown(client, Countdown_Burst);
+}
+
+void BurstTick(int client)
+{
+    if (!LocksEnabled()) return;
+    ApplyJerkCost(client, g_BurstHP[client], false, false, true);
+    g_BurstTicks[client]--;
+    if (g_BurstTicks[client] <= 0 || !AliveSurvivor(client) || !LocksEnabled() || g_ChapterClosing) return;
+    g_CountdownEnd[client][Countdown_Burst] += 1.0;
+    ArmCountdown(client, Countdown_Burst);
+}
+
+int SurvivorHealthLimit(int client)
+{
+    if (GetEntProp(client, Prop_Send, "m_isIncapacitated") && g_IncapMaxHealth != null)
+        return g_IncapMaxHealth.IntValue;
+    return GetEntProp(client, Prop_Data, "m_iMaxHealth");
+}
+
+void HealJerkTeammate(int target)
+{
+    if (!CanDraw(target) || (IsFakeClient(target) && !g_JerkHealBots.BoolValue)) return;
+    bool down = GetEntProp(target, Prop_Send, "m_isIncapacitated") != 0;
+    int limit = SurvivorHealthLimit(target);
+    int hp = GetClientHealth(target);
+    if (hp <= 0 || hp >= limit) return;
+
+    int amount = down ? g_JerkHealIncapHP.IntValue : g_JerkHealHP.IntValue;
+    if (amount == 0 && (down || g_JerkHealTempHP.FloatValue == 0.0)) return;
+    float temporary = down ? 0.0 : L4D_GetTempHealth(target);
+    int healed = hp + amount;
+    if (healed > limit) healed = limit;
+    if (healed > hp) SetEntityHealth(target, healed);
+    if (down) return;
+
+    float updated = temporary + g_JerkHealTempHP.FloatValue;
+    if (updated > float(limit - healed)) updated = float(limit - healed);
+    // Preserve any overhealth that another plugin granted before this heal.
+    float minimum = temporary - float(healed - hp);
+    if (updated < minimum) updated = minimum;
+    if (updated != temporary) L4D_SetTempHealth(target, updated);
 }
 
 void CompleteJerk(int client)
@@ -516,8 +663,25 @@ void CompleteJerk(int client)
     float origin[3], position[3];
     float effectRadius = g_JerkBileRadius.FloatValue;
     GetClientAbsOrigin(client, origin);
-    PrintToChatAll("%N成功打胶", client);
+    // A transferred countdown still belongs to the player who started it.
+    int owner = FindOnlineMember(g_JerkOwner[client]);
+    bool locked = LockById(owner, g_JerkOwner[client]);
+    if (locked)
+    {
+        int chance = g_LockChance.IntValue;
+        if (chance <= 0 || (chance < 100 && GetRandomInt(1, 100) > chance))
+        {
+            PrintToChatAll(CHAT_TAG ... "%N 佩戴了贞操锁，打胶失败！", client);
+            return;
+        }
+        char message[256];
+        Format(message, sizeof(message), "%N 戴着贞操锁打胶成功，炸膛了！", client);
+        PrintToChatAll(CHAT_TAG ... "%s", message);
+        QueueDrawNotice(message, true, true);
+    }
+    else PrintToChatAll(CHAT_TAG ... "%N成功打胶", client);
     JerkPenalty(client);
+    if (locked) StartBurst(client);
     for (int target = 1; target <= MaxClients; target++)
     {
         if (!IsClientInGame(target) || !IsPlayerAlive(target)) continue;
@@ -525,12 +689,15 @@ void CompleteJerk(int client)
         if (team != 2 && team != INFECTED_TEAM) continue;
         GetClientAbsOrigin(target, position);
         float distance = GetVectorDistance(origin, position);
+        bool protectedTarget = team == 2 && target != client && WearsLock(target);
+        if (team == 2 && target != client && !protectedTarget && g_JerkHealEnable.BoolValue && distance <= g_JerkHealRadius.FloatValue)
+            HealJerkTeammate(target);
         if (distance <= effectRadius)
         {
             if (team == 2)
             {
                 if (g_JerkBile.BoolValue) L4D_CTerrorPlayer_OnVomitedUpon(target, client);
-                if (target != client && g_ShoveSurvivors.BoolValue)
+                if (target != client && !protectedTarget && g_ShoveSurvivors.BoolValue)
                     ApplyJerkBlastToPlayer(target, client, origin, position, distance, effectRadius);
             }
             else
@@ -667,7 +834,7 @@ bool RefillDrawAmmo(int client)
 
 // Per-round priority and random survivor selection
 ConVar g_RandomPriorityCount, g_SpawnInterval;
-StringMap g_RoundPriority;
+ArrayList g_RoundPriority;
 bool g_RoundPriorityPicked;
 ArrayList g_SpawnJobs;
 Handle g_SpawnTimer;
@@ -675,10 +842,10 @@ Handle g_RoundPriorityTimer;
 
 void RegisterRoundSettings()
 {
-    g_RoundPriority = new StringMap();
+    g_RoundPriority = new ArrayList(ByteCountToCells(64));
     g_SpawnJobs = new ArrayList(4);
-    g_RandomPriorityCount = CV("draw_priority_random_member_count", "3", "每局随机优先人数，-1随机人数，-2全体，0关闭", -2.0, float(MAXPLAYERS));
-    g_SpawnInterval = CV("draw_special_spawn_interval_seconds", "0.25", "抽奖生成Tank/Witch的最短间隔秒数", 0.1, 30.0);
+    g_RandomPriorityCount = CV("draw_priority_random_member_count", "每局随机优先人数，-1随机人数，-2全体，0关闭", -2.0, float(MAXPLAYERS));
+    g_SpawnInterval = CV("draw_special_spawn_interval_seconds", "抽奖生成Tank/Witch的最短间隔秒数", 0.1, 30.0);
 }
 
 int CollectPlayers(int players[MAXPLAYERS], bool survivorsOnly)
@@ -711,53 +878,179 @@ int PickPlayer(int players[MAXPLAYERS], int index, int length)
     return selected;
 }
 
-int RollRoundPriority()
+bool LocksEnabled()
+{
+    return g_ConfigReady && g_Enable.BoolValue && g_LockEnable.BoolValue;
+}
+
+public void LockEnableChanged(ConVar convar, const char[] oldValue, const char[] newValue)
+{
+    if (convar.BoolValue)
+    {
+        if (LocksEnabled() && !g_ChapterClosing && g_RoundPriorityPicked && !g_LocksPicked)
+            DistributeLocks(false);
+        return;
+    }
+
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        delete g_Countdown[i][Countdown_Burst];
+        g_BurstTicks[i] = 0;
+    }
+    // Preserve unrelated priority prizes and ordinary incapacitation notices.
+    DrawNotice notice;
+    for (int i = g_HudQueue.Length - 1; i >= 0; i--)
+    {
+        g_HudQueue.GetArray(i, notice);
+        if (notice.lockNotice) g_HudQueue.Erase(i);
+    }
+    if (g_HudExpiry != null && g_ActiveNotice.lockNotice)
+    {
+        delete g_HudExpiry;
+        ClearCenterNotice();
+        if (g_HudQueue.Length > 0) ShowNextNotice();
+        else PrintHintTextToAll(" ");
+    }
+}
+
+bool AutoLock(int owner)
+{
+    return g_LockAdmins.BoolValue && Human(owner) && GetUserAdmin(owner) != INVALID_ADMIN_ID;
+}
+
+bool LockById(int owner, const char[] id)
+{
+    if (!LocksEnabled()) return false;
+    int state;
+    if (g_LockOverrides.GetValue(id, state)) return state != 0;
+    if (AutoLock(owner)) return true;
+    return g_SyncLocks ? g_RoundPriority.FindString(id) != -1 : g_RoundLocks.FindString(id) != -1;
+}
+
+bool WearsLock(int client)
+{
+    if (!LocksEnabled()) return false;
+    int owner = JerkPlayer(client);
+    char id[64];
+    if (!Auth(owner, id, sizeof(id))) return AutoLock(owner);
+    return LockById(owner, id);
+}
+
+void DistributeLocks(bool manual)
+{
+    if (!LocksEnabled())
+    {
+        g_LocksPicked = false;
+        return;
+    }
+    int mode = g_LockCount.IntValue;
+    g_SyncLocks = mode == -3;
+    g_LocksPicked = true;
+    g_RoundLocks.Clear();
+    int players[MAXPLAYERS], available = CollectPlayers(players, false);
+    char id[64];
+    if (!g_SyncLocks && mode != 0)
+    {
+        // Automatically locked admins never consume a random slot.
+        int eligible;
+        for (int i = 0; i < available; i++)
+            if (!AutoLock(players[i])) players[eligible++] = players[i];
+        int picks = SelectionCount(mode, eligible);
+        for (int i = 0; i < picks; i++)
+        {
+            int player = PickPlayer(players, i, eligible);
+            if (Auth(player, id, sizeof(id))) g_RoundLocks.PushString(id);
+        }
+    }
+    int total;
+    char notice[256], name[MAX_NAME_LENGTH];
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        if (!Human(client) || IsClientInKickQueue(client) || !WearsLock(client)) continue;
+        if (total % 3 == 0) strcopy(notice, sizeof(notice), "本局贞操锁佩戴者");
+        GetClientName(client, name, sizeof(name));
+        StrCat(notice, sizeof(notice), "\n");
+        StrCat(notice, sizeof(notice), name);
+        PrintToChatAll(CHAT_TAG ... "贞操锁 · %N 已佩戴%s", client, AutoLock(client) ? "（管理员）" : "");
+        if (++total % 3 == 0) QueueDrawNotice(notice, false, true);
+    }
+    if (total % 3 != 0) QueueDrawNotice(notice, false, true);
+    if (manual && !total) PrintToChatAll(CHAT_TAG ... "本局暂无贞操锁佩戴者。");
+}
+
+void AutoDistribute()
+{
+    if (!g_ConfigReady || !g_Enable.BoolValue || g_ChapterClosing) return;
+    if (!g_RoundPriorityPicked) RollRoundPriority();
+    else if (!g_LocksPicked) DistributeLocks(false);
+}
+
+int RollRoundPriority(bool manual = false)
 {
     int players[MAXPLAYERS];
     int available = CollectPlayers(players, false);
-    if (available == 0) return 0;
+    if (available == 0 && !manual) return 0;
     g_RoundPriorityPicked = true;
     g_RoundPriority.Clear();
     int count = SelectionCount(g_RandomPriorityCount.IntValue, available);
+    char notice[256], name[MAX_NAME_LENGTH], id[64];
     for (int i = 0; i < count; i++)
     {
-        char id[64];
-        if (Auth(PickPlayer(players, i, available), id, sizeof(id))) g_RoundPriority.SetValue(id, 1);
+        int player = PickPlayer(players, i, available);
+        if (!Auth(player, id, sizeof(id))) continue;
+        g_RoundPriority.PushString(id);
+        GetClientName(player, name, sizeof(name));
+        PrintToChatAll(CHAT_TAG ... "临时优先名单 · %s (%s)", name, id);
+        if (g_RoundPriority.Length % 3 == 1)
+            Format(notice, sizeof(notice), "本局临时优先名单 (%d/%d)", (g_RoundPriority.Length + 2) / 3, (count + 2) / 3);
+        StrCat(notice, sizeof(notice), "\n");
+        StrCat(notice, sizeof(notice), name);
+        if (g_RoundPriority.Length % 3 == 0) QueueDrawNotice(notice);
     }
-    if (count > 0) PrintToChatAll("[抽奖] 本局已随机选定 %d 名临时优先玩家。", count);
-    return count;
+    if (g_RoundPriority.Length % 3 != 0) QueueDrawNotice(notice);
+    if (manual && !g_RoundPriority.Length)
+    {
+        PrintToChatAll(CHAT_TAG ... "本次重抽的临时优先名单为空。");
+        QueueDrawNotice("本次重抽的临时优先名单为空");
+    }
+    DistributeLocks(manual);
+    return g_RoundPriority.Length;
 }
 
 public void EventRoundPriorityStart(Event event, const char[] name, bool dontBroadcast)
 {
-    if (!g_RoundPriorityPicked && g_ConfigReady && g_Enable.BoolValue && !g_ChapterClosing) RollRoundPriority();
+    AutoDistribute();
 }
 
 void ScheduleRoundPriority()
 {
-    if (!g_ConfigReady || g_RoundPriorityPicked || g_RoundPriorityTimer != null) return;
+    if (!g_ConfigReady || g_ChapterClosing || (g_RoundPriorityPicked && g_LocksPicked) || g_RoundPriorityTimer != null) return;
     g_RoundPriorityTimer = CreateTimer(10.0, PickRoundPriority, _, TIMER_FLAG_NO_MAPCHANGE);
 }
 
 public Action PickRoundPriority(Handle timer)
 {
     g_RoundPriorityTimer = null;
-    if (!g_RoundPriorityPicked && g_ConfigReady && g_Enable.BoolValue && !g_ChapterClosing) RollRoundPriority();
+    AutoDistribute();
     return Plugin_Stop;
 }
 
 void ResetRoundPriority()
 {
     delete g_RoundPriorityTimer;
+    g_LocksPicked = false;
+    g_SyncLocks = g_LockCount.IntValue == -3;
+    g_RoundLocks.Clear();
     g_RoundPriorityPicked = false;
     g_RoundPriority.Clear();
     g_JerkRoundCount.Clear();
+    g_LockOverrides.Clear();
 }
 
 public Action CmdProAddRandom(int client, int args)
 {
-    int picked = RollRoundPriority();
-    ReplyToCommand(client, "[抽奖] 本局临时优先名单已重新抽选，人数 %d。", picked);
+    int picked = RollRoundPriority(true);
+    ReplyToCommand(client, CHAT_TAG ... "本局临时优先名单已重新抽选，人数 %d。", picked);
     return Plugin_Handled;
 }
 
@@ -767,7 +1060,7 @@ bool RandomBlackWhite()
     int available = CollectPlayers(players, true);
     int count = SelectionCount(g_BlackWhiteCount.IntValue, available);
     for (int i = 0; i < count; i++) SetDrawBlackWhite(PickPlayer(players, i, available));
-    PrintToChatAll("[抽奖] 随机黑白作用于 %d 名生还者。", count);
+    PrintToChatAll(CHAT_TAG ... "随机黑白作用于 %d 名生还者。", count);
     return true;
 }
 
@@ -775,7 +1068,7 @@ bool SpawnSpecial(int client, bool tank)
 {
     if (g_SpawnJobs.Length >= 32)
     {
-        PrintToChatAll("[抽奖] 特殊感染者生成队列已满。");
+        PrintToChatAll(CHAT_TAG ... "特殊感染者生成队列已满。");
         return false;
     }
     float origin[3]; GetClientAbsOrigin(client, origin);
@@ -798,7 +1091,7 @@ public Action SpawnNextPrize(Handle timer)
     float origin[3];
     for (int axis = 0; axis < 3; axis++) origin[axis] = view_as<float>(job[axis+1]);
     int spawned = job[0] ? L4D2_SpawnTank(origin, NULL_VECTOR) : L4D2_SpawnWitch(origin, NULL_VECTOR);
-    if (spawned <= 0) PrintToChatAll("[抽奖] %s 生成失败，位置或实体数量可能受地图限制。", job[0] ? "Tank" : "Witch");
+    if (spawned <= 0) PrintToChatAll(CHAT_TAG ... "%s 生成失败，位置或实体数量可能受地图限制。", job[0] ? "Tank" : "Witch");
     if (g_SpawnJobs.Length > 0)
         g_SpawnTimer = CreateTimer(g_SpawnInterval.FloatValue, SpawnNextPrize, _, TIMER_FLAG_NO_MAPCHANGE);
     return Plugin_Stop;
@@ -937,7 +1230,7 @@ void ProcessDoorMovement(int userid, bool opening)
     if (!g_DoorHintShown.GetValue(id, shown))
     {
         g_DoorHintShown.SetValue(id, 1);
-        if (g_DoorProgress.BoolValue) PrintToChat(client, "[玩门抽奖] 开门、关门分别累计，分别超过 %d 次自动抽奖。本章不再重复提示。", g_DoorLimit.IntValue);
+        if (g_DoorProgress.BoolValue) PrintToChat(client, CHAT_TAG ... "安全门 · 开门、关门分别累计，分别超过 %d 次自动抽奖。本章不再重复提示。", g_DoorLimit.IntValue);
     }
     if (count <= g_DoorLimit.IntValue) count++;
     if (count > g_DoorLimit.IntValue)
@@ -957,78 +1250,81 @@ void ProcessDoorMovement(int userid, bool opening)
 public void OnPluginStart()
 {
     if (GetEngineVersion() != Engine_Left4Dead2) SetFailState("Only Left 4 Dead 2 is supported.");
-    g_ConfigVars = new ArrayList();
+    if (!MigrateDrawSettings("cfg/sourcemod/draw_settings.cfg"))
+        SetFailState("Cannot read or migrate draw_settings.cfg");
+    LoadInitialValues();
     g_PriorityIDs = new ArrayList(ByteCountToCells(64));
     g_DoorHintShown = new StringMap(); g_DoorSignals = new ArrayList(4);
     g_Credits = new StringMap(); g_Claimed = new StringMap(); g_Doors = new StringMap();
     RegisterEffectSettings();
     RegisterRoundSettings();
-    g_Enable = CV("draw_enable", "1", "总开关 0=关闭 1=开启", 0.0, 1.0);
+    g_Enable = CV("draw_enable", "总开关 0=关闭 1=开启", 0.0, 1.0);
     g_Enable.AddChangeHook(EnableChanged);
-    g_DoorEnable = CV("draw_door_enable", "1", "优先玩家开关安全门触发开关", 0.0, 1.0);
-    g_ExplosionEnable = CV("draw_explosion_enable", "1", "优先玩家引燃/引爆触发开关", 0.0, 1.0);
-    g_DoorLimit = CV("draw_door_trigger_threshold", "1", "开门与关门分别累计，分别超过此次数抽奖，仅清对应计数", 0.0);
-    g_GrantPriority = CV("draw_normal_credits_per_priority_draw", "1", "每次优先抽奖给每位在线真人增加普通次数");
-    g_GrantChapter = CV("draw_normal_chapter_credits", "3", "每章节每位真人初始普通次数，中途首次加入补领一次");
-    g_NormalFreeze = CV("draw_normal_freeze_duration_seconds", "15", "普通个人冰冻秒数", 0.1, 3600.0);
-    g_PriorityFreeze = CV("draw_priority_freeze_bomb_duration_seconds", "15", "优先冰冻炸弹造成的冰冻秒数", 0.1, 3600.0);
-    g_FreezeCountdown = CV("draw_priority_freeze_bomb_countdown_seconds", "8", "优先冰冻炸弹引爆倒计时秒数", 1.0, 3600.0);
-    g_FreezeRadius = CV("draw_priority_freeze_bomb_radius", "200", "冰冻炸弹半径", 1.0, 10000.0);
-    g_BombCountdown = CV("draw_priority_time_bomb_countdown_seconds", "8", "定时炸弹倒计时秒数", 1.0, 3600.0);
-    g_BombRadius = CV("draw_priority_time_bomb_radius", "200", "定时炸弹半径", 1.0, 10000.0);
-    g_BombDamage = CV("draw_priority_time_bomb_center_damage_percent", "80", "定时炸弹中心伤害，占最大实血百分比，可超过100");
-    g_DrugSeconds = CV("draw_priority_drug_duration_seconds", "30", "个人中毒持续秒数", 0.1, 3600.0);
-    g_MoonGravity = CV("draw_gravity_low_multiplier", "0.1", "个人低重力倍率", 0.01, 8.0);
-    g_MoonSeconds = CV("draw_gravity_low_duration_seconds", "180", "个人低重力秒数", 0.1, 3600.0);
-    g_HeavyGravity = CV("draw_gravity_high_multiplier", "3", "个人高重力倍率，死亡或回合结束解除", 0.01, 8.0);
-    g_HealMin = CV("draw_priority_heal_min_hp", "1", "加血最小值");
-    g_HealMax = CV("draw_priority_heal_max_hp", "99", "加血最大值");
-    g_HurtMin = CV("draw_priority_hurt_min_hp", "1", "扣血最小值");
-    g_HurtMax = CV("draw_priority_hurt_max_hp", "99", "扣血最大值");
-    g_ExplosionCooldown = CV("draw_explosion_cooldown_seconds", "0", "同一玩家同一物品类型触发间隔秒数，0=关闭", 0.0, 3600.0);
-    g_DoorCooldown = CV("draw_door_cooldown_seconds", "0", "每人玩门抽奖冷却秒数，0无冷却，支持小数", 0.0, 3600.0);
-    g_NormalCooldown = CV("draw_normal_cooldown_seconds", "0", "每人普通抽奖冷却秒数，0无冷却，支持小数", 0.0, 3600.0);
-    g_TestCooldown = CV("draw_test_cooldown_seconds", "0", "每人drawpro/drawnrm测试冷却秒数（分别计时），0无冷却，支持小数", 0.0, 3600.0);
-    g_Debug = CV("draw_debug_enable", "0", "触发诊断输出服务器日志，0关闭1开启", 0.0, 1.0);
-    g_DoorProgress = CV("draw_door_progress_hint_enable", "1", "每人每章节仅首次有效开关门提示一次；0关闭提示", 0.0, 1.0);
-    g_JerkDelay = CV("draw_jerk_countdown_seconds", "5", "打胶倒计时秒数，两奖池共用，支持小数", 0.1, 3600.0);
-    g_JerkDamage = CV("draw_jerk_self_damage_hp", "20", "打胶自身扣血，先实血后按倍率扣虚血；0不扣");
-    g_JerkRadius = CV("draw_jerk_infected_damage_radius", "100", "打胶伤害半径，游戏距离单位", 0.0, 10000.0);
-    g_JerkKill = CV("draw_jerk_infected_damage_enable", "1", "是否对范围内感染者结算打胶伤害，0否1是", 0.0, 1.0);
-    g_JerkBile = CV("draw_jerk_bile_survivors_enable", "0", "打胶胆汁作用于生还者", 0.0, 1.0);
-    g_JerkCooldown = CV("draw_jerk_test_cooldown_seconds", "0", "游客jerk off测试冷却秒数，0无冷却，支持小数", 0.0, 3600.0);
-    g_AllTempHealth = CV("draw_priority_all_temp_health_total_hp", "100", "全员指定虚血总量，保留1实血，其余为虚血；存活站立生还者含BOT", 1.0, 10000.0);
-    g_AllNormalCredits = CV("draw_priority_bonus_normal_credits", "3", "全员普通次数奖项额外赠送次数，与每次优先固定赠送叠加");
+    g_DoorEnable = CV("draw_door_enable", "优先玩家开关安全门触发开关", 0.0, 1.0);
+    g_ExplosionEnable = CV("draw_explosion_enable", "优先玩家引燃/引爆触发开关", 0.0, 1.0);
+    g_DoorLimit = CV("draw_door_trigger_threshold", "开门与关门分别累计，分别超过此次数抽奖，仅清对应计数", 0.0);
+    g_GrantPriority = CV("draw_normal_credits_per_priority_draw", "每次优先抽奖给每位在线真人增加普通次数");
+    g_GrantChapter = CV("draw_normal_chapter_credits", "每章节每位真人初始普通次数，中途首次加入补领一次");
+    g_NormalFreeze = CV("draw_normal_freeze_duration_seconds", "普通个人冰冻秒数", 0.1, 3600.0);
+    g_PriorityFreeze = CV("draw_priority_freeze_bomb_duration_seconds", "优先冰冻炸弹造成的冰冻秒数", 0.1, 3600.0);
+    g_FreezeCountdown = CV("draw_priority_freeze_bomb_countdown_seconds", "优先冰冻炸弹引爆倒计时秒数", 1.0, 3600.0);
+    g_FreezeRadius = CV("draw_priority_freeze_bomb_radius", "冰冻炸弹半径", 1.0, 10000.0);
+    g_BombCountdown = CV("draw_priority_time_bomb_countdown_seconds", "定时炸弹倒计时秒数", 1.0, 3600.0);
+    g_BombRadius = CV("draw_priority_time_bomb_radius", "定时炸弹半径", 1.0, 10000.0);
+    g_BombDamage = CV("draw_priority_time_bomb_center_damage_percent", "定时炸弹中心伤害，占最大实血百分比，可超过100");
+    g_DrugSeconds = CV("draw_priority_drug_duration_seconds", "个人中毒持续秒数", 0.1, 3600.0);
+    g_MoonGravity = CV("draw_gravity_low_multiplier", "个人低重力倍率", 0.01, 8.0);
+    g_MoonSeconds = CV("draw_gravity_low_duration_seconds", "个人低重力秒数", 0.1, 3600.0);
+    g_HeavyGravity = CV("draw_gravity_high_multiplier", "个人高重力倍率，死亡或回合结束解除", 0.01, 8.0);
+    g_HealMin = CV("draw_priority_heal_min_hp", "加血最小值");
+    g_HealMax = CV("draw_priority_heal_max_hp", "加血最大值");
+    g_HurtMin = CV("draw_priority_hurt_min_hp", "扣血最小值");
+    g_HurtMax = CV("draw_priority_hurt_max_hp", "扣血最大值");
+    g_ExplosionCooldown = CV("draw_explosion_cooldown_seconds", "同一玩家同一物品类型触发间隔秒数，0=关闭", 0.0, 3600.0);
+    g_DoorCooldown = CV("draw_door_cooldown_seconds", "每人玩门抽奖冷却秒数，0无冷却，支持小数", 0.0, 3600.0);
+    g_NormalCooldown = CV("draw_normal_cooldown_seconds", "每人普通抽奖冷却秒数，0无冷却，支持小数", 0.0, 3600.0);
+    g_TestCooldown = CV("draw_test_cooldown_seconds", "每人drawpro/drawnrm测试冷却秒数（分别计时），0无冷却，支持小数", 0.0, 3600.0);
+    g_Debug = CV("draw_debug_enable", "触发诊断输出服务器日志，0关闭1开启", 0.0, 1.0);
+    g_DoorProgress = CV("draw_door_progress_hint_enable", "每人每章节仅首次有效开关门提示一次；0关闭提示", 0.0, 1.0);
+    g_JerkDelay = CV("draw_jerk_countdown_seconds", "打胶倒计时秒数，两奖池共用，支持小数", 0.1, 3600.0);
+    g_JerkDamage = CV("draw_jerk_self_damage_hp", "打胶自身扣血，先实血后按倍率扣虚血；0不扣");
+    g_JerkRadius = CV("draw_jerk_infected_damage_radius", "打胶伤害半径，游戏距离单位", 0.0, 10000.0);
+    g_JerkKill = CV("draw_jerk_infected_damage_enable", "是否对范围内感染者结算打胶伤害，0否1是", 0.0, 1.0);
+    g_JerkBile = CV("draw_jerk_bile_survivors_enable", "打胶胆汁作用于生还者", 0.0, 1.0);
+    g_JerkCooldown = CV("draw_jerk_test_cooldown_seconds", "游客jerk off测试冷却秒数，0无冷却，支持小数", 0.0, 3600.0);
+    g_AllTempHealth = CV("draw_priority_all_temp_health_total_hp", "全员指定虚血总量，保留1实血，其余为虚血；存活站立生还者含BOT", 1.0, 10000.0);
+    g_AllNormalCredits = CV("draw_priority_bonus_normal_credits", "全员普通次数奖项额外赠送次数，与每次优先固定赠送叠加");
     char key[128], desc[160];
     for (int boss = 0; boss < sizeof(g_BossKeys); boss++)
     {
         Format(key, sizeof(key), "draw_%s_kill_pool", g_BossKeys[boss]);
-        g_BossPool[boss] = CV(key, "0", "击杀奖池：0关闭，1普通，2优先", 0.0, 2.0);
+        g_BossPool[boss] = CV(key, "击杀奖池：0关闭，1普通，2优先", 0.0, 2.0);
         Format(key, sizeof(key), "draw_%s_kill_weapon_mode", g_BossKeys[boss]);
-        g_BossWeapon[boss] = CV(key, "3", "最后一击：1枪杀，2近战，3两者", 1.0, 3.0);
+        g_BossWeapon[boss] = CV(key, "最后一击：1枪杀，2近战，3两者", 1.0, 3.0);
         Format(key, sizeof(key), "draw_%s_kill_recipient_mode", g_BossKeys[boss]);
-        g_BossTarget[boss] = CV(key, "1", "发奖对象：1击杀者，2随机人数，3全体合资格生还者", 1.0, 3.0);
+        g_BossTarget[boss] = CV(key, "发奖对象：1击杀者，2随机人数，3全体合资格生还者", 1.0, 3.0);
         Format(key, sizeof(key), "draw_%s_kill_random_count", g_BossKeys[boss]);
-        g_BossCount[boss] = CV(key, "1", "随机模式不重复抽取的人数", 1.0, float(MAXPLAYERS));
+        g_BossCount[boss] = CV(key, "随机模式不重复抽取的人数", 1.0, float(MAXPLAYERS));
     }
     for (int i = 0; i < P_COUNT; i++)
     {
         Format(key, sizeof(key), "draw_priority_weight_%s", g_PKeys[i]);
         Format(desc, sizeof(desc), "优先奖池：%s，整数权重，0=不参与", g_PNames[i]);
-        g_PWeight[i] = CV(key, "10", desc);
+        g_PWeight[i] = CV(key, desc);
     }
     for (int i = 0; i < N_COUNT; i++)
     {
         Format(key, sizeof(key), "draw_normal_weight_%s", g_NKeys[i]);
         Format(desc, sizeof(desc), "普通奖池：%s，整数权重，0=不参与", g_NNames[i]);
-        g_NWeight[i] = CV(key, "10", desc);
+        g_NWeight[i] = CV(key, desc);
     }
     for (int i = 0; i < 8; i++)
     {
         Format(key, sizeof(key), "draw_explosion_%s_enable", g_ExplosionKeys[i]);
         Format(desc, sizeof(desc), "%s提示与优先抽奖开关", g_ExplosionNames[i]);
-        g_ExplosionType[i] = CV(key, g_ExplosionDefaults[i], desc, 0.0, 1.0);
+        g_ExplosionType[i] = CV(key, desc, 0.0, 1.0);
     }
+    delete g_InitialValues;
     RegServerCmd("draw_priority_clear", CmdPriorityClear, "清空优先名单，仅服务器控制台");
     RegServerCmd("draw_priority_add", CmdPriorityAdd, "添加一个固定格式Steam2 ID，仅服务器控制台");
     RegConsoleCmd("sm_draw", CmdDraw, "直接消费一次普通机会");
@@ -1036,8 +1332,9 @@ public void OnPluginStart()
     RegAdminCmd("sm_drawadm", CmdDrawAdmin, ADMFLAG_GENERIC, "打开抽奖管理菜单");
     RegAdminCmd("sm_proaddrnd", CmdProAddRandom, ADMFLAG_GENERIC, "重抽本局临时优先名单");
     RegAdminCmd("sm_proadd", CmdProAdd, ADMFLAG_GENERIC, "sm_proadd <Steam2 ID>：添加本次运行的优先名单");
-    RegConsoleCmd("sm_drawnrm", CmdDrawNormalTest, "游客测试：免费进行一次普通抽奖");
-    RegConsoleCmd("sm_drawpro", CmdDrawPro, "游客可用的优先抽奖测试，跳过名单，实际结算奖品及全员赠送");
+    RegAdminCmd("sm_drawnrm", CmdDrawNormalTest, ADMFLAG_GENERIC, "管理员免费测试普通抽奖");
+    RegAdminCmd("sm_drawpro", CmdDrawPro, ADMFLAG_GENERIC, "管理员测试优先抽奖，实际发奖并赠送次数");
+    RegConsoleCmd("sm_lock", CmdLock, "切换自己的贞操锁佩戴状态");
     RegConsoleCmd("sm_jerk", CmdJerk, "游客测试：聊天输入 !jerk off，启动打胶倒计时");
     HookEvent("door_open", EventDoor, EventHookMode_Pre);
     HookEvent("door_close", EventDoor, EventHookMode_Pre);
@@ -1060,21 +1357,15 @@ public void OnPluginStart()
     HookEvent("player_left_start_area", EventRoundPriorityStart);
     HookEvent("player_left_safe_area", EventRoundPriorityStart);
     HookEventEx("survival_round_start", EventRoundPriorityStart);
-    // Migrate renamed keys, then fill missing settings before loading the CFG files.
-    if (!MigrateDrawSettings("cfg/sourcemod/draw_settings.cfg"))
+    // An interrupted file swap must not be mistaken for a fresh installation.
+    if (!FileExists(MEMBER_CFG) && FileExists(MEMBER_BACKUP) && !RenameFile(MEMBER_CFG, MEMBER_BACKUP))
     {
-        SetFailState("Cannot safely migrate draw_settings.cfg. Check write permissions or use the current CFG names.");
+        SetFailState("Restore the priority member list from %s", MEMBER_BACKUP);
         return;
     }
-    EnsureConfig("draw_settings", 0);
-    EnsureConfig("draw_priority", 1);
-    EnsureConfig("draw_normal", 2);
-    EnsureConfig("draw_priority_memberlist", 3);
-    // SourceMod calls OnConfigsExecuted only after these queued files execute,
-    // including late plugin loads. Do not grant chapter credits before that.
-    AutoExecConfig(false, "draw_settings");
-    AutoExecConfig(false, "draw_priority");
-    AutoExecConfig(false, "draw_normal");
+    EnsureMemberConfig();
+    for (int i = 0; i < sizeof(g_NumericConfigs); i++)
+        AutoExecConfig(false, g_NumericConfigs[i]);
     AutoExecConfig(false, "draw_priority_memberlist");
 }
 
@@ -1086,9 +1377,13 @@ bool AliveSurvivor(int client)
 {
     return client > 0 && client <= MaxClients && IsClientInGame(client) && GetClientTeam(client) == 2 && IsPlayerAlive(client);
 }
+bool CanDraw(int client)
+{
+    return AliveSurvivor(client) && !GetEntProp(client, Prop_Send, "m_isHangingFromLedge");
+}
 bool Standing(int client)
 {
-    return AliveSurvivor(client) && !GetEntProp(client, Prop_Send, "m_isIncapacitated") && !GetEntProp(client, Prop_Send, "m_isHangingFromLedge");
+    return CanDraw(client) && !GetEntProp(client, Prop_Send, "m_isIncapacitated");
 }
 bool Auth(int client, char[] id, int size)
 {
@@ -1096,16 +1391,9 @@ bool Auth(int client, char[] id, int size)
 }
 bool Priority(int client)
 {
-    char id[64], entry[64];
+    char id[64];
     if (!Auth(client, id, sizeof(id))) return false;
-    int selected;
-    if (g_RoundPriority.GetValue(id, selected)) return true;
-    for (int i = 0; i < g_PriorityIDs.Length; i++)
-    {
-        g_PriorityIDs.GetString(i, entry, sizeof(entry));
-        if (StrEqual(id, entry)) return true;
-    }
-    return false;
+    return g_RoundPriority.FindString(id) != -1 || g_PriorityIDs.FindString(id) != -1;
 }
 public Action CmdPriorityClear(int args)
 {
@@ -1136,7 +1424,7 @@ void ClaimChapter(int client)
     if (g_Claimed.GetValue(id, claimed)) return;
     g_Claimed.SetValue(id, 1);
     AddCredit(id, g_GrantChapter.IntValue);
-    PrintToChat(client, "\x04[抽奖]\x01 本章初始次数 +%d，当前 %d 次。输入 !ldw 抽奖。", g_GrantChapter.IntValue, Balance(id));
+    PrintToChat(client, CHAT_TAG ... "本章初始次数 +%d，当前 %d 次。输入 !ldw 抽奖。", g_GrantChapter.IntValue, Balance(id));
 }
 public void OnClientPostAdminCheck(int client)
 {
@@ -1146,10 +1434,11 @@ public void OnClientPostAdminCheck(int client)
 public void OnConfigsExecuted()
 {
     g_ConfigReady = true;
+    if (!g_LocksPicked) g_SyncLocks = g_LockCount.IntValue == -3;
     int priorityTotal, normalTotal;
     for (int i = 0; i < P_COUNT; i++) priorityTotal += g_PWeight[i].IntValue;
     for (int i = 0; i < N_COUNT; i++) normalTotal += g_NWeight[i].IntValue;
-    PrintToServer("[Dual Draw] CFG loaded: enable=%d, chapter=%d, grant=%d, priority total=%d, normal total=%d, IDs=%d",
+    PrintToServer("[立牌的惊喜] CFG loaded: enable=%d, chapter=%d, grant=%d, priority total=%d, normal total=%d, IDs=%d",
         g_Enable.IntValue, g_GrantChapter.IntValue, g_GrantPriority.IntValue, priorityTotal, normalTotal, g_PriorityIDs.Length);
     for (int i = 1; i <= MaxClients; i++) ClaimChapter(i);
     ScanProps();
@@ -1175,7 +1464,7 @@ public void OnMapStart()
 }
 public void OnMapEnd()
 {
-    ClearJerkHud();
+    ClearDrawNotices();
     ResetEffects();
     ResetRoundPriority();
     g_ConfigReady = false;
@@ -1183,8 +1472,8 @@ public void OnMapEnd()
 
 public void OnPluginEnd()
 {
-    ClearJerkHud();
-    ResetEffects();
+    ClearDrawNotices();
+    if (g_SpawnJobs != null) ResetEffects();
 }
 public void OnClientDisconnect(int client)
 {
@@ -1195,6 +1484,7 @@ public void OnClientDisconnect(int client)
 }
 public void EventRoundStart(Event event, const char[] name, bool dontBroadcast)
 {
+    ClearDrawNotices();
     ResetEffects();
     ResetRoundPriority();
     g_ChapterClosing = false;
@@ -1202,7 +1492,13 @@ public void EventRoundStart(Event event, const char[] name, bool dontBroadcast)
     for (int i = 1; i <= MaxClients; i++) ClaimChapter(i);
     ScanProps();
 }
-public void EventRoundEnd(Event event, const char[] name, bool dontBroadcast) { ResetEffects(); }
+public void EventRoundEnd(Event event, const char[] name, bool dontBroadcast)
+{
+    g_ChapterClosing = true;
+    delete g_RoundPriorityTimer;
+    g_DoorSignals.Clear();
+    ResetEffects();
+}
 public void EventTransition(Event event, const char[] name, bool dontBroadcast)
 {
     g_ChapterClosing = true;
@@ -1216,8 +1512,12 @@ public void EventDeath(Event event, const char[] name, bool dontBroadcast)
 }
 public void EnableChanged(ConVar convar, const char[] oldValue, const char[] newValue)
 {
-    if (!convar.BoolValue) { ResetEffects(); }
-    else for (int i = 1; i <= MaxClients; i++) ClaimChapter(i);
+    if (!convar.BoolValue) { ResetEffects(); ClearDrawNotices(); }
+    else
+    {
+        for (int i = 1; i <= MaxClients; i++) ClaimChapter(i);
+        ScheduleRoundPriority();
+    }
 }
 
 public Action CmdDraw(int client, int args)
@@ -1239,7 +1539,9 @@ void DisplayDrawMenu(int client)
     char id[64];
     if (!Auth(client, id, sizeof(id))) return;
     Menu menu = new Menu(DrawMenu);
-    menu.SetTitle("普通抽奖\n剩余次数：%d", Balance(id));
+    if (LocksEnabled())
+        menu.SetTitle("立牌的惊喜 · 普通抽奖\n剩余次数：%d  贞操锁：%s", Balance(id), WearsLock(client) ? "已佩戴" : "未佩戴");
+    else menu.SetTitle("立牌的惊喜 · 普通抽奖\n剩余次数：%d", Balance(id));
     menu.AddItem("draw", "抽一次");
     menu.Display(client, MENU_TIME_FOREVER);
 }
@@ -1259,18 +1561,18 @@ void DrawUsingCredit(int client)
 {
     if (Human(client)) ClaimChapter(client);
     if (!Human(client)) return;
-    if (!g_Enable.BoolValue || !g_ConfigReady || g_ChapterClosing) { PrintToChat(client, "[抽奖] 当前不可抽奖。"); return; }
-    if (!Standing(client)) { PrintToChat(client, "[抽奖] 次数保留，请在存活、站立的幸存者状态抽取。"); return; }
+    if (!g_Enable.BoolValue || !g_ConfigReady || g_ChapterClosing) { PrintToChat(client, CHAT_TAG ... "当前不可抽奖。"); return; }
+    if (!CanDraw(client)) { PrintToChat(client, CHAT_TAG ... "次数保留，请在存活且未挂边的生还者状态抽取。"); return; }
     char id[64]; if (!Auth(client, id, sizeof(id))) return;
     int count = Balance(id);
-    if (count <= 0) { PrintToChat(client, "[抽奖] 没有普通抽奖次数。"); return; }
+    if (count <= 0) { PrintToChat(client, CHAT_TAG ... "没有普通抽奖次数。"); return; }
     if (Cooling(client, g_NormalCooldown, g_LastNormal[client], "普通抽奖", true)) return;
     int prize = Roll(false);
-    if (prize < 0) { PrintToChat(client, "[抽奖] 普通奖池权重全部为0，未扣次数。"); return; }
+    if (prize < 0) { PrintToChat(client, CHAT_TAG ... "普通奖池权重全部为0，未扣次数。"); return; }
     g_Credits.SetValue(id, count - 1);
     bool success = ApplyNormal(client, prize);
-    if (!success) { AddCredit(id, 1); PrintToChat(client, "[抽奖] 奖项执行失败，已退还次数。"); }
-    else { g_LastNormal[client] = GetGameTime(); PrintToChatAll("\x04[普通抽奖]\x03 %N\x01 抽到：%s", client, g_NNames[prize]); }
+    if (!success) { AddCredit(id, 1); PrintToChat(client, CHAT_TAG ... "奖项执行失败，已退还次数。"); }
+    else { g_LastNormal[client] = GetGameTime(); PrintToChatAll(CHAT_TAG ... "普通抽奖 · %N\x01 抽到：%s", client, g_NNames[prize]); }
 }
 
 int Roll(bool priority)
@@ -1288,20 +1590,20 @@ int Roll(bool priority)
 }
 public Action CmdDrawPro(int client, int args)
 {
-    if (!Human(client)) { ReplyToCommand(client, "[抽奖] 请由游戏内真人玩家执行 !drawpro。"); return Plugin_Handled; }
+    if (!Human(client)) { ReplyToCommand(client, CHAT_TAG ... "请由游戏内真人玩家执行 !drawpro。"); return Plugin_Handled; }
     if (!g_ConfigReady || !g_Enable.BoolValue || g_ChapterClosing)
     {
-        ReplyToCommand(client, "[抽奖] 配置未就绪、插件关闭或章节已结束，无法测试。");
+        ReplyToCommand(client, CHAT_TAG ... "配置未就绪、插件关闭或章节已结束，无法测试。");
         return Plugin_Handled;
     }
-    if (!Standing(client))
+    if (!CanDraw(client))
     {
-        ReplyToCommand(client, "[抽奖] 请在存活、站立的幸存者状态测试优先奖池。");
+        ReplyToCommand(client, CHAT_TAG ... "请在存活且未挂边的生还者状态测试优先奖池。");
         return Plugin_Handled;
     }
     if (RollTotal(true) <= 0)
     {
-        ReplyToCommand(client, "[抽奖] 优先奖池总权重为0，未抽奖、未发赠送次数。");
+        ReplyToCommand(client, CHAT_TAG ... "优先奖池总权重为0，未抽奖、未发赠送次数。");
         return Plugin_Handled;
     }
     if (Cooling(client, g_TestCooldown, g_LastTest[client], "测试抽奖", true)) return Plugin_Handled;
@@ -1334,9 +1636,9 @@ void AwardPriorityPrize(int client, int prize, const char[] reason)
         // Credit is reflected in the single public result announcement.
     }
     char message[256]; Format(message, sizeof(message), "%N：%s\n优先抽奖：%s", client, reason, g_PNames[prize]);
-    PrintToChatAll("\x04[优先抽奖]\x03 %N\x01 因%s，抽到：%s（在线真人普通次数 +%d）", client, reason, g_PNames[prize], amount);
-    PrintHintTextToAll("%s", message);
-    if (!ApplyPriority(client, prize)) PrintToChatAll("[优先抽奖] 本次奖项未生效（角色非站立幸存者，或生成位置/实体受限）。");
+    PrintToChatAll(CHAT_TAG ... "优先抽奖 · %N\x01 因%s，抽到：%s（在线真人普通次数 +%d）", client, reason, g_PNames[prize], amount);
+    QueueDrawNotice(message);
+    if (!ApplyPriority(client, prize)) PrintToChatAll(CHAT_TAG ... "优先抽奖 · 本次奖项未生效（角色状态不适用，或生成位置/实体受限）。");
 }
 
 // Explosion recognition follows the supplied announcer's model/attacker attribution.
@@ -1409,7 +1711,7 @@ void ExplosionNotice(int entity, int client)
     g_EntityConsumed[entity] = true; // one object, one event even when OnKilled + break_prop both fire
     if (g_Debug.BoolValue) LogMessage("[Explosion] client=%N entity=%d type=%d priority=%d", client, entity, type, Priority(client));
     if (!g_Enable.BoolValue || !g_ExplosionEnable.BoolValue || !g_ExplosionType[type].BoolValue || !g_ConfigReady || g_ChapterClosing) return;
-    PrintToChatAll("\x04[提示]\x03 %N\x01 %s！", client, g_ExplosionNames[type]);
+    PrintToChatAll(CHAT_TAG ... "%N\x01 %s！", client, g_ExplosionNames[type]);
     if (!Priority(client)) return;
     if (Cooling(client, g_ExplosionCooldown, g_LastExplosion[client][type], "物品抽奖", true)) return;
     if (PriorityDraw(client, g_ExplosionNames[type])) g_LastExplosion[client][type] = GetGameTime();
@@ -1457,7 +1759,7 @@ bool ApplyPriority(int client, int prize)
     {
         bool started;
         for (int i = 1; i <= MaxClients; i++)
-            if (StartJerk(i, true)) started = true;
+            if (StartJerk(i)) started = true;
         return started;
     }
     if (prize == 16)
@@ -1466,8 +1768,8 @@ bool ApplyPriority(int client, int prize)
         KickClient(client, "你抽中了踢出房间，可以重新加入。");
         return true;
     }
-    if (prize == 12) return StartJerk(client);
-    if (prize != 0 && !Standing(client)) return false;
+    if (prize == 12) return CanDraw(client) && StartJerk(client);
+    if (prize != 0 && !CanDraw(client)) return false;
     switch (prize)
     {
         case 0: return true;
@@ -1486,7 +1788,7 @@ bool ApplyPriority(int client, int prize)
         case 8: ForcePlayerSuicide(client);
         case 9:
         {
-            int hp = GetClientHealth(client), maxhp = GetEntProp(client, Prop_Data, "m_iMaxHealth");
+            int hp = GetClientHealth(client), maxhp = SurvivorHealthLimit(client);
             int value = hp + RandomRange(g_HealMin, g_HealMax);
             if (value > maxhp) value = maxhp;
             if (value < hp) value = hp;
@@ -1613,44 +1915,13 @@ void ResetEffects()
     for (int i = 1; i <= MaxClients; i++) ClearClientEffects(i);
 }
 
-// kind: 0=settings, 1=priority weights, 2=normal weights, 3=member list.
-void EnsureConfig(const char[] filename, int kind)
+void EnsureMemberConfig()
 {
-    char path[PLATFORM_MAX_PATH];
-    Format(path, sizeof(path), "cfg/sourcemod/%s.cfg", filename);
-    if (FileExists(path)) { if (kind != 3) AppendMissingConfig(path, kind); return; }
-    if (!DirExists("cfg/sourcemod") && !CreateDirectory("cfg/sourcemod", 511))
-    {
-        SetFailState("Cannot create cfg/sourcemod directory");
-        return;
-    }
-    File file = OpenFile(path, "w");
-    if (file == null) { SetFailState("Cannot create %s", path); return; }
-    file.WriteLine("// Dual Draw %s - missing files are generated once; existing files are preserved.", VERSION);
-    if (kind == 3)
-    {
-        file.WriteLine("// Server-only list commands, not CVars. Add one Steam2 ID per line.");
-        file.WriteLine("draw_priority_clear");
-        file.WriteLine("// draw_priority_add \"STEAM_1:0:12345678\"");
-        delete file;
-        return;
-    }
-    else if (kind != 0) file.WriteLine("// Integer weights: probability = weight / sum of weights in THIS pool. 0=excluded.");
-    char name[128], value[64], description[256];
-    for (int i = 0; i < g_ConfigVars.Length; i++)
-    {
-        ConVar cvar = view_as<ConVar>(g_ConfigVars.Get(i));
-        cvar.GetName(name, sizeof(name));
-        int category = 0;
-        if (StrContains(name, "draw_priority_weight_") == 0) category = 1;
-        else if (StrContains(name, "draw_normal_weight_") == 0) category = 2;
-        if (category != kind) continue;
-        cvar.GetDefault(value, sizeof(value));
-        cvar.GetDescription(description, sizeof(description));
-        file.WriteLine("// %s", description);
-        file.WriteLine("%s \"%s\"", name, value);
-        file.WriteLine("");
-    }
+    if (FileExists(MEMBER_CFG)) return;
+    File file = OpenFile(MEMBER_CFG, "w");
+    if (file == null) SetFailState("Cannot create %s", MEMBER_CFG);
+    file.WriteLine("// Steam2 priority members, one draw_priority_add command per line.");
+    file.WriteLine("draw_priority_clear");
     delete file;
 }
 
@@ -1662,7 +1933,7 @@ bool Cooling(int client, ConVar cvar, float last, const char[] label, bool notif
     if (seconds <= 0.0) return false;
     float remaining = seconds - (GetGameTime() - last);
     if (remaining <= 0.0) return false;
-    if (notify) PrintToChat(client, "[抽奖] %s 冷却剩余 %.2f 秒。", label, remaining);
+    if (notify) PrintToChat(client, CHAT_TAG ... "%s 冷却剩余 %.2f 秒。", label, remaining);
     if (g_Debug.BoolValue) LogMessage("[Cooldown] %N %s remaining=%.3f configured=%.3f", client, label, remaining, seconds);
     return true;
 }
@@ -1670,47 +1941,13 @@ bool Cooling(int client, ConVar cvar, float last, const char[] label, bool notif
 public Action CmdJerk(int client, int args)
 {
     char argument[32]; GetCmdArgString(argument, sizeof(argument)); TrimString(argument);
-    if (!StrEqual(argument, "off", false)) { ReplyToCommand(client, "[打胶] 用法：聊天 !jerk off，控制台 sm_jerk off。"); return Plugin_Handled; }
-    if (!Human(client) || !Standing(client)) { ReplyToCommand(client, "[打胶] 仅游戏内存活、站立的真人生还者可测试。"); return Plugin_Handled; }
-    if (!g_Enable.BoolValue || !g_ConfigReady || g_ChapterClosing) { ReplyToCommand(client, "[打胶] 插件未开启、配置未就绪或章节已结束。"); return Plugin_Handled; }
+    if (!StrEqual(argument, "off", false)) { ReplyToCommand(client, CHAT_TAG ... "用法：聊天 !jerk off，控制台 sm_jerk off。"); return Plugin_Handled; }
+    if (!Human(client) || !CanDraw(client)) { ReplyToCommand(client, CHAT_TAG ... "仅游戏内存活且未挂边的真人生还者可测试。"); return Plugin_Handled; }
+    if (!g_Enable.BoolValue || !g_ConfigReady || g_ChapterClosing) { ReplyToCommand(client, CHAT_TAG ... "插件未开启、配置未就绪或章节已结束。"); return Plugin_Handled; }
     if (Cooling(client, g_JerkCooldown, g_LastJerk[client], "打胶测试", true)) return Plugin_Handled;
     if (StartJerk(client)) g_LastJerk[client] = GetGameTime();
     return Plugin_Handled;
 }
-// Upgrade existing configs without rewriting any existing values or member commands.
-void AppendMissingConfig(const char[] path, int kind)
-{
-    File file = OpenFile(path, "r");
-    if (file == null) { LogError("Cannot read existing config %s", path); return; }
-    StringMap present = new StringMap();
-    char line[1024], name[128];
-    while (file.ReadLine(line, sizeof(line)))
-    {
-        CleanDrawCfgLine(line);
-        if (!line[0] || StrContains(line, "//") == 0) continue;
-        BreakString(line, name, sizeof(name));
-        ToLowerDrawKey(name);
-        present.SetValue(name, 1);
-    }
-    delete file;
-    file = OpenFile(path, "a");
-    if (file == null) { delete present; LogError("Cannot append missing CVars to %s", path); return; }
-    char value[64], description[256]; int ignored;
-    for (int i = 0; i < g_ConfigVars.Length; i++)
-    {
-        ConVar cvar = view_as<ConVar>(g_ConfigVars.Get(i));
-        cvar.GetName(name, sizeof(name));
-        int category;
-        if (StrContains(name, "draw_priority_weight_") == 0) category = 1;
-        else if (StrContains(name, "draw_normal_weight_") == 0) category = 2;
-        if (category != kind || present.GetValue(name, ignored)) continue;
-        cvar.GetDefault(value, sizeof(value)); cvar.GetDescription(description, sizeof(description));
-        file.WriteLine(""); file.WriteLine("// Added by Dual Draw %s: %s", VERSION, description);
-        file.WriteLine("%s \"%s\"", name, value);
-    }
-    delete file; delete present;
-}
-
 void AddPriorityMember(const char[] id)
 {
     g_PriorityIDs.PushString(id);
@@ -1720,40 +1957,40 @@ public Action CmdProAdd(int client, int args)
 {
     if (args != 1)
     {
-        ReplyToCommand(client, "用法：sm_proadd <Steam2 ID>");
+        ReplyToCommand(client, CHAT_TAG ... "用法：sm_proadd <Steam2 ID>");
         return Plugin_Handled;
     }
     char id[64];
     GetCmdArg(1, id, sizeof(id));
     AddPriorityMember(id);
-    ReplyToCommand(client, "[抽奖] 已加入运行名单：%s。永久保留请写入名单 CFG。", id);
+    ReplyToCommand(client, CHAT_TAG ... "已加入运行名单：%s。永久保留请写入名单 CFG。", id);
     return Plugin_Handled;
 }
 
 bool FreeNormalDraw(int client, const char[] reason)
 {
-    if (!Human(client) || !Standing(client) || IsClientInKickQueue(client)) return false;
+    if (!Human(client) || !CanDraw(client) || IsClientInKickQueue(client)) return false;
     int prize = Roll(false);
     if (prize < 0) return false;
     if (!ApplyNormal(client, prize))
     {
-        PrintToChat(client, "[普通抽奖] 奖项执行失败。");
+        PrintToChat(client, CHAT_TAG ... "普通抽奖 · 奖项执行失败。");
         return false;
     }
-    PrintToChatAll("\x04[普通抽奖]\x03 %N\x01 因%s，抽到：%s", client, reason, g_NNames[prize]);
+    PrintToChatAll(CHAT_TAG ... "普通抽奖 · %N\x01 因%s，抽到：%s", client, reason, g_NNames[prize]);
     return true;
 }
 
 public Action CmdDrawNormalTest(int client, int args)
 {
-    if (!Human(client) || !Standing(client) || !g_ConfigReady || !g_Enable.BoolValue || g_ChapterClosing)
+    if (!Human(client) || !CanDraw(client) || !g_ConfigReady || !g_Enable.BoolValue || g_ChapterClosing)
     {
-        ReplyToCommand(client, "[抽奖] 当前无法测试，请由站立的真人生还者在章节进行中使用。");
+        ReplyToCommand(client, CHAT_TAG ... "当前无法测试，请由存活且未挂边的真人生还者在章节进行中使用。");
         return Plugin_Handled;
     }
     if (RollTotal(false) <= 0)
     {
-        ReplyToCommand(client, "[抽奖] 普通奖池总权重为0。");
+        ReplyToCommand(client, CHAT_TAG ... "普通奖池总权重为0。");
         return Plugin_Handled;
     }
     if (!Cooling(client, g_TestCooldown, g_LastNormalTest[client], "普通测试抽奖", true)
@@ -1963,7 +2200,7 @@ public void DispatchBossDraw(DataPack pack)
     for (int client = 1; client <= MaxClients; client++)
     {
         if (target == 1 && client != killer) continue;
-        if (Human(client) && Standing(client) && !IsClientInKickQueue(client)) users[count++] = GetClientUserId(client);
+        if (Human(client) && CanDraw(client) && !IsClientInKickQueue(client)) users[count++] = GetClientUserId(client);
     }
     int draws = count;
     if (target == 2 && draws > g_BossCount[boss].IntValue) draws = g_BossCount[boss].IntValue;
@@ -1975,7 +2212,7 @@ public void DispatchBossDraw(DataPack pack)
         int userid = users[pick];
         users[pick] = users[i];
         int client = GetClientOfUserId(userid);
-        if (!Human(client) || !Standing(client) || IsClientInKickQueue(client)) continue;
+        if (!Human(client) || !CanDraw(client) || IsClientInKickQueue(client)) continue;
         if (pool == 2) PriorityDraw(client, reason, true);
         else FreeNormalDraw(client, reason);
     }
@@ -2188,11 +2425,11 @@ bool WriteMigratedDrawSettings(const char[] path, ArrayList lines, StringMap act
     }
     if (!RenameFile(path, temporary))
     {
-        if (!RenameFile(path, backup)) LogError("[Dual Draw] Restore the original settings from %s", backup);
+        if (!RenameFile(path, backup)) LogError("[立牌的惊喜] Restore the original settings from %s", backup);
         DeleteFile(temporary);
         return false;
     }
-    LogMessage("[Dual Draw] Updated settings names. Original CFG saved at %s", backup);
+    LogMessage("[立牌的惊喜] Updated settings names. Original CFG saved at %s", backup);
     return true;
 }
 
@@ -2203,14 +2440,17 @@ enum DrawAdminMode
     Admin_PriorityPrize,
     Admin_NormalZero,
     Admin_PriorityZero,
-    Admin_ReloadWeights
+    Admin_ReloadWeights,
+    Admin_RoundList,
+    Admin_GeneralList,
+    Admin_LockManagement
 };
 
 public Action CmdDrawAdmin(int client, int args)
 {
     if (!Human(client))
     {
-        ReplyToCommand(client, "[抽奖] 请在游戏内使用此菜单。");
+        ReplyToCommand(client, CHAT_TAG ... "请在游戏内使用此菜单。");
         return Plugin_Handled;
     }
     DisplayDrawAdmin(client);
@@ -2221,12 +2461,15 @@ void DisplayDrawAdmin(int client)
 {
     if (!Human(client) || IsClientInKickQueue(client) || !CheckCommandAccess(client, "sm_drawadm", ADMFLAG_GENERIC)) return;
     Menu menu = new Menu(DrawAdminMenu);
-    menu.SetTitle("抽奖管理");
+    menu.SetTitle("立牌的惊喜 · 抽奖管理");
     menu.AddItem("0", "普通奖池");
     menu.AddItem("1", "优先奖池");
     menu.AddItem("2", "普通权重");
     menu.AddItem("3", "优先权重");
     menu.AddItem("4", "读取默认cfg权重");
+    menu.AddItem("5", "临时优先名单管理");
+    menu.AddItem("6", "一般优先名单管理");
+    menu.AddItem("7", "贞操锁管理");
     menu.Display(client, MENU_TIME_FOREVER);
 }
 
@@ -2244,11 +2487,14 @@ public int DrawAdminMenu(Menu menu, MenuAction action, int client, int selection
     if (mode == Admin_ReloadWeights)
     {
         if (ReloadDrawWeights())
-            PrintToChat(client, "[抽奖] 已从服务器的两份奖池 CFG 重新读取权重。");
+            PrintToChat(client, CHAT_TAG ... "已从服务器的两份奖池 CFG 重新读取权重。");
         else
-            PrintToChat(client, "[抽奖] CFG 权重读取失败，当前权重已保留。请查看服务器日志。");
+            PrintToChat(client, CHAT_TAG ... "CFG 权重读取失败，当前权重已保留。请查看服务器日志。");
         DisplayDrawAdmin(client);
     }
+    else if (mode == Admin_LockManagement) ShowLockMenu(client);
+    else if (mode == Admin_RoundList || mode == Admin_GeneralList)
+        ShowMemberActions(client, mode == Admin_RoundList);
     else DisplayAdminPrizes(client, mode);
     return 0;
 }
@@ -2304,16 +2550,16 @@ public int DrawAdminPrizeMenu(Menu menu, MenuAction action, int client, int sele
     {
         ConVar weight = priority ? g_PWeight[prize] : g_NWeight[prize];
         weight.IntValue = 0;
-        PrintToChat(client, "[抽奖] %s%02d 的运行权重已归零。", priority ? "P" : "N", prize + 1);
+        PrintToChat(client, CHAT_TAG ... "%s%02d 的运行权重已归零。", priority ? "P" : "N", prize + 1);
     }
-    else if (!g_Enable.BoolValue || !g_ConfigReady || g_ChapterClosing || !Standing(client) || IsClientInKickQueue(client))
-        PrintToChat(client, "[抽奖] 请在章节进行中，以站立且存活的生还者身份领取奖项。");
+    else if (!g_Enable.BoolValue || !g_ConfigReady || g_ChapterClosing || !CanDraw(client) || IsClientInKickQueue(client))
+        PrintToChat(client, CHAT_TAG ... "请在章节进行中，以存活且未挂边的生还者身份领取奖项。");
     else if (priority)
         AwardPriorityPrize(client, prize, "管理员直接选择");
     else if (ApplyNormal(client, prize))
-        PrintToChatAll("[普通抽奖] %N 直接选择了 N%02d %s。", client, prize + 1, g_NNames[prize]);
+        PrintToChatAll(CHAT_TAG ... "普通抽奖 · %N 直接选择了 N%02d %s。", client, prize + 1, g_NNames[prize]);
     else
-        PrintToChat(client, "[抽奖] 该普通奖项执行失败。");
+        PrintToChat(client, CHAT_TAG ... "该普通奖项执行失败。");
 
     DisplayAdminPrizes(client, mode, GetMenuSelectionPosition());
     return 0;
@@ -2345,8 +2591,7 @@ bool ReadDrawWeightFile(const char[] path, bool priority, int[] weights)
         ConVar weight = priority ? g_PWeight[i] : g_NWeight[i];
         weight.GetName(key, sizeof(key));
         indices.SetValue(key, i);
-        weight.GetDefault(value, sizeof(value));
-        weights[i] = StringToInt(value);
+        weights[i] = -1;
     }
     bool valid = true;
     int lineNumber;
@@ -2380,5 +2625,318 @@ bool ReadDrawWeightFile(const char[] path, bool priority, int[] weights)
     if (valid && !file.EndOfFile()) valid = false;
     delete file;
     delete indices;
+    for (int i = 0; i < count; i++)
+    {
+        if (weights[i] >= 0) continue;
+        LogError("[Draw Admin] Missing weight in %s for prize %d", path, i + 1);
+        return false;
+    }
     return valid;
+}
+
+// Membership controls. General edits update only the selected Steam2 ID on disk.
+static const char g_MemberActions[][] = {"查看", "添加", "删除"};
+
+bool CanManageMembers(int client)
+{
+    return Human(client) && !IsClientInKickQueue(client) && CheckCommandAccess(client, "sm_drawadm", ADMFLAG_GENERIC);
+}
+
+// Explicit choices are keyed by Steam2 and take precedence until the next round.
+bool TogglePlayerLock(int actor, int target)
+{
+    char id[64];
+    if (!LocksEnabled() || !Auth(target, id, sizeof(id)) || IsClientInKickQueue(target)) return false;
+    bool wear = !LockById(target, id);
+    g_LockOverrides.SetValue(id, wear);
+    if (actor == target)
+        PrintToChatAll(CHAT_TAG ... "%N %s了贞操锁。", target, wear ? "戴上" : "摘下");
+    else
+        PrintToChatAll(CHAT_TAG ... "管理员 %N 为 %N %s了贞操锁。", actor, target, wear ? "戴上" : "摘下");
+    return true;
+}
+
+public Action CmdLock(int client, int args)
+{
+    if (!Human(client))
+        ReplyToCommand(client, CHAT_TAG ... "请由游戏内真人玩家使用 !lock。");
+    else if (!LocksEnabled())
+        ReplyToCommand(client, CHAT_TAG ... "贞操锁模块当前未开启。");
+    else if (!TogglePlayerLock(client, client))
+        ReplyToCommand(client, CHAT_TAG ... "无法读取身份，请稍后再试。");
+    return Plugin_Handled;
+}
+
+void ShowLockMenu(int client, int page = 0)
+{
+    if (!CanManageMembers(client)) return;
+    Menu menu = new Menu(LockMenuHandler);
+    menu.SetTitle("贞操锁管理 · 选择玩家切换佩戴");
+    menu.AddItem("switch", g_LockEnable.BoolValue ? "总开关：已开启（点击关闭）" : "总开关：已关闭（点击开启）");
+    if (LocksEnabled())
+    {
+        menu.AddItem("wear", "全体在线玩家戴上");
+        menu.AddItem("remove", "全体在线玩家摘下");
+        char id[64], info[24], label[128];
+        for (int i = 1; i <= MaxClients; i++)
+        {
+            if (!Auth(i, id, sizeof(id)) || IsClientInKickQueue(i)) continue;
+            IntToString(GetClientUserId(i), info, sizeof(info));
+            Format(label, sizeof(label), "[%s] %N", LockById(i, id) ? "已佩戴" : "未佩戴", i);
+            menu.AddItem(info, label);
+        }
+    }
+    else if (!g_Enable.BoolValue)
+        menu.AddItem("disabled", "抽奖插件总开关已关闭", ITEMDRAW_DISABLED);
+    menu.ExitBackButton = true;
+    menu.DisplayAt(client, page < menu.ItemCount ? page : 0, MENU_TIME_FOREVER);
+}
+
+public int LockMenuHandler(Menu menu, MenuAction action, int client, int selection)
+{
+    if (action == MenuAction_End)
+    {
+        delete menu;
+        return 0;
+    }
+    if (action == MenuAction_Cancel && selection == MenuCancel_ExitBack)
+    {
+        DisplayDrawAdmin(client);
+        return 0;
+    }
+    if (action != MenuAction_Select || !CanManageMembers(client)) return 0;
+    char info[24];
+    menu.GetItem(selection, info, sizeof(info));
+    int page = GetMenuSelectionPosition();
+    if (StrEqual(info, "switch"))
+    {
+        g_LockEnable.BoolValue = !g_LockEnable.BoolValue;
+        PrintToChat(client, CHAT_TAG ... "贞操锁总开关已%s。", g_LockEnable.BoolValue ? "开启" : "关闭");
+        page = 0;
+    }
+    else if (!LocksEnabled())
+        PrintToChat(client, CHAT_TAG ... "贞操锁模块当前未开启。");
+    else if (StrEqual(info, "wear") || StrEqual(info, "remove"))
+    {
+        bool wear = StrEqual(info, "wear");
+        char id[64];
+        int count;
+        for (int i = 1; i <= MaxClients; i++)
+        {
+            if (!Auth(i, id, sizeof(id)) || IsClientInKickQueue(i)) continue;
+            g_LockOverrides.SetValue(id, wear);
+            count++;
+        }
+        PrintToChatAll(CHAT_TAG ... "管理员 %N 为全体在线玩家（%d 人）%s了贞操锁。", client, count, wear ? "戴上" : "摘下");
+    }
+    else if (!TogglePlayerLock(client, GetClientOfUserId(StringToInt(info))))
+        PrintToChat(client, CHAT_TAG ... "玩家已离线或身份暂不可用。");
+    ShowLockMenu(client, page);
+    return 0;
+}
+
+void ShowMemberActions(int client, bool temporary)
+{
+    if (!CanManageMembers(client)) return;
+    Menu menu = new Menu(MemberActionMenu);
+    menu.SetTitle("%s优先名单管理", temporary ? "临时" : "一般");
+    for (int i = 0; i < sizeof(g_MemberActions); i++)
+    {
+        char key[8];
+        Format(key, sizeof(key), "%d%d", temporary, i);
+        menu.AddItem(key, g_MemberActions[i]);
+    }
+    menu.ExitBackButton = true;
+    menu.Display(client, MENU_TIME_FOREVER);
+}
+
+public int MemberActionMenu(Menu menu, MenuAction action, int client, int selection)
+{
+    if (action == MenuAction_End) delete menu;
+    else if (action == MenuAction_Cancel && selection == MenuCancel_ExitBack) DisplayDrawAdmin(client);
+    else if (action == MenuAction_Select && CanManageMembers(client))
+    {
+        char key[8];
+        menu.GetItem(selection, key, sizeof(key));
+        ShowMemberChoices(client, key[0] == '1', key[1] - '0');
+    }
+    return 0;
+}
+
+int FindOnlineMember(const char[] id)
+{
+    char current[64];
+    for (int i = 1; i <= MaxClients; i++)
+        if (Auth(i, current, sizeof(current)) && !IsClientInKickQueue(i) && StrEqual(id, current)) return i;
+    return 0;
+}
+
+void AddMemberChoice(Menu menu, bool temporary, int operation, int player, const char[] id)
+{
+    char info[80], label[160], name[MAX_NAME_LENGTH];
+    if (player) GetClientName(player, name, sizeof(name));
+    else strcopy(name, sizeof(name), "离线");
+    Format(label, sizeof(label), "%s (%s)", name, id);
+    // The first two digits encode list and action. Never split Steam2 IDs on ':'.
+    Format(info, sizeof(info), "%d%d%s", temporary, operation, id);
+    menu.AddItem(info, label, operation == 0 ? ITEMDRAW_DISABLED : ITEMDRAW_DEFAULT);
+}
+
+void ShowMemberChoices(int client, bool temporary, int operation, int page = 0)
+{
+    if (!CanManageMembers(client)) return;
+    ArrayList members = temporary ? g_RoundPriority : g_PriorityIDs;
+    Menu menu = new Menu(MemberChoiceMenu);
+    menu.SetTitle("%s优先名单 · %s", temporary ? "临时" : "一般", g_MemberActions[operation]);
+    char id[64];
+    if (operation == 1)
+    {
+        for (int i = 1; i <= MaxClients; i++)
+        {
+            if (!Auth(i, id, sizeof(id)) || IsClientInKickQueue(i) || members.FindString(id) != -1) continue;
+            AddMemberChoice(menu, temporary, operation, i, id);
+        }
+    }
+    else
+    {
+        for (int i = 0; i < members.Length; i++)
+        {
+            members.GetString(i, id, sizeof(id));
+            AddMemberChoice(menu, temporary, operation, FindOnlineMember(id), id);
+        }
+    }
+    if (!menu.ItemCount)
+        menu.AddItem(temporary ? "10" : "00", operation == 1 ? "暂无可添加的在线玩家" : "名单为空", ITEMDRAW_DISABLED);
+    menu.ExitBackButton = true;
+    menu.DisplayAt(client, page < menu.ItemCount ? page : 0, MENU_TIME_FOREVER);
+}
+
+public int MemberChoiceMenu(Menu menu, MenuAction action, int client, int selection)
+{
+    if (action == MenuAction_End)
+    {
+        delete menu;
+        return 0;
+    }
+    if (action != MenuAction_Select && !(action == MenuAction_Cancel && selection == MenuCancel_ExitBack)) return 0;
+    if (!CanManageMembers(client)) return 0;
+
+    char info[80];
+    menu.GetItem(action == MenuAction_Select ? selection : 0, info, sizeof(info));
+    bool temporary = info[0] == '1';
+    if (action == MenuAction_Cancel)
+    {
+        ShowMemberActions(client, temporary);
+        return 0;
+    }
+    int operation = info[1] - '0';
+    if (operation != 1 && operation != 2) return 0;
+    ChangeMember(client, temporary, operation == 1, info[2]);
+    ShowMemberChoices(client, temporary, operation, GetMenuSelectionPosition());
+    return 0;
+}
+
+void ChangeMember(int client, bool temporary, bool add, const char[] id)
+{
+    ArrayList members = temporary ? g_RoundPriority : g_PriorityIDs;
+    bool present = members.FindString(id) != -1;
+    if (!g_ConfigReady || add == present || (add && !FindOnlineMember(id)))
+    {
+        PrintToChat(client, CHAT_TAG ... "名单或玩家状态已变化，请重新选择。");
+        return;
+    }
+    if (!temporary && !SaveGeneralMember(id, add))
+    {
+        PrintToChat(client, CHAT_TAG ... "名单保存失败，请检查名单 CFG 的格式及写入权限。");
+        return;
+    }
+    if (temporary) g_RoundPriorityPicked = true;
+    if (add) members.PushString(id);
+    else
+    {
+        // A legacy CFG can contain repeated commands for the same account.
+        int index;
+        while ((index = members.FindString(id)) != -1) members.Erase(index);
+    }
+    PrintToChat(client, CHAT_TAG ... "%s优先名单已%s %s。", temporary ? "临时" : "一般", add ? "添加" : "删除", id);
+}
+
+bool SaveGeneralMember(const char[] id, bool add)
+{
+    char stage[PLATFORM_MAX_PATH];
+    Format(stage, sizeof(stage), "%s.edit.tmp", MEMBER_CFG);
+    if (FileExists(MEMBER_BACKUP))
+    {
+        LogError("Check the previous priority list backup: %s", MEMBER_BACKUP);
+        return false;
+    }
+    File original = OpenFile(MEMBER_CFG, "r");
+    if (original == null) return false;
+    File edited = OpenFile(stage, "w");
+    if (edited == null)
+    {
+        delete original;
+        return false;
+    }
+
+    char raw[2048], line[2048], command[64], entry[64];
+    bool valid = true, listed = false;
+    while (original.ReadLine(raw, sizeof(raw)))
+    {
+        int length = strlen(raw);
+        if (length == sizeof(raw) - 1 && raw[length - 1] != '\n')
+        {
+            valid = false;
+            break;
+        }
+        while (length && (raw[length - 1] == '\r' || raw[length - 1] == '\n')) raw[--length] = 0;
+        strcopy(line, sizeof(line), raw);
+        CleanDrawCfgLine(line);
+        int comment = StrContains(line, "//");
+        if (comment >= 0) line[comment] = 0;
+        TrimString(line);
+        if (StrContains(line, ";") != -1)
+        {
+            valid = false;
+            break;
+        }
+        if (line[0])
+        {
+            int offset = BreakString(line, command, sizeof(command));
+            if (StrEqual(command, "draw_priority_clear", false)) listed = false;
+            if (offset >= 0 && StrEqual(command, "draw_priority_add", false))
+            {
+                BreakString(line[offset], entry, sizeof(entry));
+                if (StrEqual(entry, id))
+                {
+                    listed = true;
+                    if (!add) continue;
+                }
+            }
+        }
+        if (!edited.WriteLine("%s", raw))
+        {
+            valid = false;
+            break;
+        }
+    }
+    valid = valid && original.EndOfFile();
+    delete original;
+    if (valid && add && !listed) valid = edited.WriteLine("draw_priority_add \"%s\"", id);
+    valid = valid && edited.Flush();
+    delete edited;
+
+    if (!valid || !RenameFile(MEMBER_BACKUP, MEMBER_CFG))
+    {
+        DeleteFile(stage);
+        return false;
+    }
+    if (!RenameFile(MEMBER_CFG, stage))
+    {
+        if (!RenameFile(MEMBER_CFG, MEMBER_BACKUP)) LogError("Restore the priority member list from %s", MEMBER_BACKUP);
+        DeleteFile(stage);
+        return false;
+    }
+    if (!DeleteFile(MEMBER_BACKUP)) LogError("Remove the old priority list backup before editing again: %s", MEMBER_BACKUP);
+    return true;
 }
