@@ -28,13 +28,15 @@ l4d2-plugins-store/
 Release 正文按提交记录列出插件变更。PR 只做试打包，合入 `master` 后的发布条件和本地验证方式见[发布说明](tools/store/README.md)。
 
 ## 如何贡献插件
-若希望向本仓库贡献新插件，请确保：
-1. **目录命名规范**：`自选-插件功能描述(版本号)(作者)`
-2. **目录结构完整**：插件内容须放置于 `left4dead2/` 子目录下，保持与服务器目录一致的路径结构
-3. **包含可运行文件**：SourceMod 插件须在 `addons/sourcemod/plugins/` 中包含 `.smx`；VScript 插件须在 `scripts/vscripts/` 中包含 `.nut` 和加载入口，无需 `.smx`
-4. **包含源码与安装说明**：SourceMod 插件建议附上 `addons/sourcemod/scripting/` 下的 `.sp`；VScript 插件应说明共享加载文件（例如 `director_base_addon.nut`）的合并方式，避免覆盖其他插件
-5. **配置文件齐全**：如有 ConVar 配置，请一并放入 `cfg/sourcemod/` 目录
-提交方式：Fork 本仓库后发起 Pull Request。
+
+新增或更新插件时，请先阅读[仓库维护规范](AGENTS.md)。Fork 本仓库，按以下要求整理后发起 Pull Request。
+
+1. 新增普通备选插件使用 `plugins/自选-插件功能描述(版本号)(作者)/`。运行文件按服务器目录结构放入 `left4dead2/`，配齐所需资源。ConVar 配置通常放在 `left4dead2/cfg/sourcemod/`。
+2. 在插件目录根部同步编写 `README.md`，与 `left4dead2/` 同级。依次使用“简介、可用指令、前置依赖、配置、来源与许可、更新日志”六个二级标题，不加插件名大标题。无内容的章节写 `无`。“配置”只列配置文件相对插件目录的路径，每个文件一条。
+3. **SourceMod 插件**须在 `left4dead2/addons/sourcemod/plugins/` 提供可运行的 `.smx`。使用 SourceMod 1.11 的 `spcomp` 和配套 include 编译，不依赖仅 1.12 或更高版本支持的 API。未经验证不得声称兼容。
+4. 除另有保密要求外，建议在 `left4dead2/addons/sourcemod/scripting/` 附上对应的 `.sp`。随包的 `.inc` 仅限本插件专用头文件。通用头文件从对应插件、扩展或平台获取，不重复上传或覆盖。在“前置依赖”中写明提供方和必要版本，区分编译依赖和运行依赖。
+5. **VScript 插件**须在 `left4dead2/scripts/vscripts/` 提供 `.nut` 和加载入口，无需 `.smx`。使用 `director_base_addon.nut` 等共享文件时，在简介中说明如何合并加载项，保留其他插件的内容。
+
 ## 相关项目
 - **服务器面板**：[l4d2-server-next](https://github.com/LaoYutang/l4d2-server-next) - 使用本仓库作为插件商店数据源的 L4D2 服务器管理面板
 ## 许可证
