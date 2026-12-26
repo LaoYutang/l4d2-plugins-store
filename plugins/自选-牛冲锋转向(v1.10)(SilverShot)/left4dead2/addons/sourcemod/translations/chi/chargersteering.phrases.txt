@@ -1,0 +1,15 @@
+"Phrases"
+{
+	"ChargerSteering_Mouse"
+	{
+		"chi"			"冲锋时，移动鼠标即可转向。"
+	}
+	"ChargerSteering_Strafe"
+	{
+		"chi"			"冲锋时，按左右移动键（A/D）即可横移。"
+	}
+	"ChargerSteering_Both"
+	{
+		"chi"			"冲锋时，移动鼠标转向，或用左右移动键（A/D）横移。"
+	}
+}
