@@ -5,11 +5,11 @@
 #include <left4dhooks>
 
 #define CVAR_FLAGS FCVAR_NOTIFY
-#define PLUGIN_VERSION "2.3"
+#define PLUGIN_VERSION "2.3.1"
 
 public Plugin myinfo = {
 	name = "Tank Anti-Stuck",
-	author = "Dragokas, X光",
+	author = "Dragokas, X光, laoyutang",
 	description = "Teleport tank if he was stuck within collision and can't move",
 	version = PLUGIN_VERSION,
 	url = "https://github.com/dragokas"
@@ -17,6 +17,9 @@ public Plugin myinfo = {
 
 /*
 	ChangeLog:
+
+	2.3.1 (30-December-2026) - laoyutang
+	 修复坦克死亡、失控或交接后旧定时器误传送玩家的问题，分开记录每只坦克的跑图检测次数。
 
 	2.3 (06-December-2023)
 	 插件作者只维护到2.2版本,2.3版本全新修改.
@@ -37,7 +40,7 @@ public Plugin myinfo = {
 	2.0 (05-May-2019)
 	 - Collision with another clients (include other tanks) is now not considered as stuck.
 	 - Fixed case when TR_DidHit() could return wrong result due to extracting info from global trace.
-	 - Added "l4d_TankAntiStuck_dest_object" ConVar to control the destination, 
+	 - Added "l4d_TankAntiStuck_dest_object" ConVar to control the destination,
 	 where you want to teleport tank to:
 	 (0 - next to current tank, 1 - next to another tank, 2 - next to player). By default: 1 (previously, it was: 2).
 
@@ -55,7 +58,7 @@ public Plugin myinfo = {
 	 - Tank angry detection is improved
 	 - Tank stuck detection is improved to avoid false positives
 
-	1.3 
+	1.3
 	 - Added some missing ConVar hooks.
 
 	1.2 (05-Mar-2019)
@@ -120,7 +123,17 @@ bool g_bEnabled, g_bMapStarted;
 bool g_bAngry[MAXPLAYERS+1];
 
 int g_iPunish = 1;
-int g_iStuckTimes[MAXPLAYERS+1], g_iRushTimes[MAXPLAYERS+1];
+int g_iStuckTimes[MAXPLAYERS+1], g_iRushTimes[MAXPLAYERS+1][MAXPLAYERS+1];
+
+enum struct TankTrace {
+	int serial;
+	int generation; // 检测愤怒改为检测位置时换句柄，但仍是同一代
+	DataPack pending;
+	Handle check; // 先检测愤怒，进入战斗后改为检测位置
+	Handle timeout;
+	Handle rusher;
+}
+TankTrace g_Trace[MAXPLAYERS+1];
 
 public void OnPluginStart() {
 	CreateConVar("l4d_tank_anti_stuck_version", PLUGIN_VERSION, "Plugin Version", FCVAR_DONTRECORD);
@@ -148,6 +161,7 @@ public void OnPluginStart() {
 
 	RegAdminCmd("sm_tkfk", Cmd_TankAntiStuck, ADMFLAG_ROOT, "插件开关指令");
 
+	HookConVarChange(g_cAllIntellect,		ConVarChanged);
 	HookConVarChange(g_cEnabled,			ConVarChanged);
 	HookConVarChange(g_cTankDistanceMax,	ConVarChanged);
 	HookConVarChange(g_cMinTransmit,		ConVarChanged);
@@ -156,19 +170,34 @@ public void OnPluginStart() {
 	HookConVarChange(g_cRusherPunish,		ConVarChanged);
 	HookConVarChange(g_cRusherEnable,		ConVarChanged);
 
+	// 开关关闭期间也要观察回合边界，避免重开后沿用上一回合的状态。
+	HookEvent("tank_spawn", Event_TankSpawn);
+	HookEvent("player_spawn", Event_PlayerSpawn);
+	HookEvent("player_death", Event_Retire, EventHookMode_Pre);
+	HookEvent("tank_frustrated", Event_Retire, EventHookMode_Pre);
+	HookEvent("player_team", Event_PlayerTeam, EventHookMode_Pre);
+	HookEvent("player_bot_replace", Event_Replace, EventHookMode_Pre);
+	HookEvent("bot_player_replace", Event_Replace, EventHookMode_Pre);
+	HookEvent("round_start", Event_RoundStart, EventHookMode_PostNoCopy);
+	HookEvent("round_end", Event_RoundEnd, EventHookMode_PostNoCopy);
+	HookEvent("finale_win", Event_RoundEnd, EventHookMode_PostNoCopy);
+	HookEvent("mission_lost", Event_RoundEnd, EventHookMode_PostNoCopy);
+	HookEvent("map_transition", Event_RoundEnd, EventHookMode_PostNoCopy);
+	HookEvent("finale_vehicle_leaving", Event_RoundEnd, EventHookMode_PostNoCopy);
 	HookEntityOutput("trigger_finale", "FinaleStart", OnFinaleStart);
 
 	AutoExecConfig(true, "l4d_tank_antistuck");
 }
 
-bool CheckTankIntellect(int tank) {
-	if (g_cAllIntellect.BoolValue)
-		return true;
-	else
-		if (IsFakeClient(tank))
-			return true;
+bool IsLiveTank(int client) {
+	return client > 0 && client <= MaxClients && IsClientInGame(client) && IsPlayerAlive(client)
+		&& GetClientTeam(client) == 3 && GetEntProp(client, Prop_Send, "m_zombieClass") == 8
+		&& !GetEntProp(client, Prop_Send, "m_isGhost") && !GetEntProp(client, Prop_Send, "m_isIncapacitated");
+}
 
-	return false;
+bool CanTrace(int client) {
+	return g_bEnabled && g_bMapStarted && IsLiveTank(client)
+		&& (g_cAllIntellect.BoolValue || IsFakeClient(client));
 }
 
 public void OnConfigsExecuted() {
@@ -181,12 +210,32 @@ public void OnConfigsExecuted() {
 
 	if (g_cTankClawRange.FloatValue > g_fTankClawRange)
 		g_fTankClawRange = g_cTankClawRange.FloatValue;
-	
+
 	g_fTankClawRange *= 2; // to be sure
+	for (int client = 1; client <= MaxClients; client++) {
+		if (g_bMapStarted && IsLiveTank(client))
+			BeginTankTracing(client);
+	}
 }
 
 public void ConVarChanged(ConVar convar, const char[] oldValue, const char[] newValue) {
 	GetCvars();
+	if (convar != g_cEnabled && convar != g_cAllIntellect && convar != g_cRusherPunish && convar != g_cRusherEnable)
+		return;
+
+	// 仅恢复已确认的坦克。掉控事件可能比队伍和职业属性的更新更早到达。
+	for (int client = 1; client <= MaxClients; client++) {
+		if (!g_bEnabled)
+			g_Trace[client].pending = null;
+		if (!g_Trace[client].serial)
+			continue;
+		if (!IsLiveTank(client) || GetClientSerial(client) != g_Trace[client].serial)
+			StopTracing(client);
+		else if (convar == g_cEnabled || convar == g_cAllIntellect)
+			BeginTankTracing(client);
+		else if (g_Trace[client].check != null)
+			UpdateRusherTimer(client);
+	}
 }
 
 void GetCvars() {
@@ -195,43 +244,14 @@ void GetCvars() {
 	g_fNonAngryTime = g_cNonAngryTime.FloatValue;
 	g_fMinTransmit = g_cMinTransmit.FloatValue;
 	g_fMaxTransmit = g_cMaxTransmit.FloatValue;
-	InitHook();
-}
-
-void InitHook() {
-	static bool bHooked;
-
-	if (g_bEnabled) {
-		if (!bHooked) {
-			HookEvent("tank_spawn",				Event_TankSpawn,		EventHookMode_Post);
-			HookEvent("player_death",			Event_PlayerDeath,		EventHookMode_Pre);
-			HookEvent("round_start",			Event_RoundStart,		EventHookMode_PostNoCopy);
-			HookEvent("round_end",				Event_RoundEnd,			EventHookMode_PostNoCopy);
-			HookEvent("finale_win",				Event_RoundEnd,			EventHookMode_PostNoCopy);
-			HookEvent("mission_lost",			Event_RoundEnd,			EventHookMode_PostNoCopy);
-			HookEvent("map_transition",			Event_RoundEnd,			EventHookMode_PostNoCopy);
-			HookEvent("finale_vehicle_leaving", Event_RoundEnd, 		EventHookMode_PostNoCopy);
-			bHooked = true;
-		}
-	}
-	else {
-		if (bHooked) {
-			UnhookEvent("tank_spawn",			Event_TankSpawn,		EventHookMode_Post);
-			UnhookEvent("player_death",			Event_PlayerDeath,		EventHookMode_Pre);
-			UnhookEvent("round_start",			Event_RoundStart,		EventHookMode_PostNoCopy);
-			UnhookEvent("round_end",			Event_RoundEnd,			EventHookMode_PostNoCopy);
-			UnhookEvent("finale_win",			Event_RoundEnd,			EventHookMode_PostNoCopy);
-			UnhookEvent("mission_lost",			Event_RoundEnd,			EventHookMode_PostNoCopy);
-			UnhookEvent("map_transition",		Event_RoundEnd,			EventHookMode_PostNoCopy);
-			HookEvent("finale_vehicle_leaving", Event_RoundEnd, 		EventHookMode_PostNoCopy);
-			bHooked = false;
-		}
-	}
 }
 
 Action Cmd_TankAntiStuck(int client, int args) {
 	g_cEnabled.BoolValue = !g_bEnabled;
-	PrintToChat(client, "\x04[提示]\x05坦克传送功能已\x03%s\x05.", g_bEnabled ? "开启" : "关闭");
+	if (client == 0)
+		ReplyToCommand(client, "[提示] 坦克传送功能已%s.", g_bEnabled ? "开启" : "关闭");
+	else
+		PrintToChat(client, "\x04[提示]\x05坦克传送功能已\x03%s\x05.", g_bEnabled ? "开启" : "关闭");
 
 	return Plugin_Handled;
 }
@@ -251,138 +271,255 @@ public void OnMapStart() {
 public void OnMapEnd() {
 	g_iPunish = 1;
 	g_bMapStarted = false;
+	for (int client = 1; client <= MaxClients; client++)
+		StopTracing(client);
 }
 
 public void OnClientDisconnect(int client) {
-	if (IsFakeClient(client))
-		return;
-
-	g_iRushTimes[client] = 0;
+	RetireClient(client);
 }
 
 void OnFinaleStart(const char[] output, int caller, int activator, float delay) {
+	if (!g_bMapStarted)
+		return;
 	int entity = FindEntityByClassname(-1, "trigger_finale");
 
 	if (entity != -1)
 		g_iPunish = GetEntProp(entity, Prop_Data, "m_type");
 }
 
+// 当前回调由 Plugin_Stop 结束。其他定时器立即释放，迟到回调不得操作新一代句柄。
+void CancelTraceTimer(Handle &slot, Handle running) {
+	if (slot == running)
+		slot = null;
+	else
+		delete slot;
+}
+
+void StopTracing(int client, Handle running = null) {
+	if (client <= 0 || client > MaxClients)
+		return;
+
+	g_Trace[client].pending = null; // DataPack 由已排队的帧回调释放
+	g_Trace[client].serial = 0;
+	g_Trace[client].generation++;
+	CancelTraceTimer(g_Trace[client].check, running);
+	CancelTraceTimer(g_Trace[client].timeout, running);
+	CancelTraceTimer(g_Trace[client].rusher, running);
+}
+
+// 旧定时器即使遇到同一连接再次成为坦克，也只能结束自己。
+bool CheckTrace(int client, Handle timer) {
+	if (client <= 0 || client > MaxClients || timer == null)
+		return false;
+	if (timer != g_Trace[client].check && timer != g_Trace[client].timeout && timer != g_Trace[client].rusher)
+		return false;
+	if (CanTrace(client) && GetClientSerial(client) == g_Trace[client].serial)
+		return true;
+
+	StopTracing(client, timer);
+	return false;
+}
+
+void RetireClient(int client) {
+	if (client <= 0 || client > MaxClients)
+		return;
+	StopTracing(client);
+	for (int tank = 1; tank <= MaxClients; tank++)
+		g_iRushTimes[tank][client] = 0;
+}
+
+void Event_Retire(Event event, const char[] name, bool dontBroadcast) {
+	RetireClient(GetClientOfUserId(event.GetInt("userid")));
+}
+
+void Event_PlayerTeam(Event event, const char[] name, bool dontBroadcast) {
+	if (event.GetInt("team") != 3)
+		RetireClient(GetClientOfUserId(event.GetInt("userid")));
+}
+
+public void L4D_OnEnterGhostState(int client) {
+	StopTracing(client);
+}
+
+public void L4D_OnMaterializeFromGhost(int client) {
+	ObserveSpawn(client, false);
+}
+
 void Event_TankSpawn(Event event, const char[] name, bool dontBroadcast) {
-	if (!g_bEnabled || !g_bMapStarted) return;
-	
-	int client = GetClientOfUserId(event.GetInt("userid"));
-	
-	if (CheckTankIntellect(client)) {
+	ObserveSpawn(GetClientOfUserId(event.GetInt("userid")), true);
+}
+
+void Event_PlayerSpawn(Event event, const char[] name, bool dontBroadcast) {
+	ObserveSpawn(GetClientOfUserId(event.GetInt("userid")), false);
+}
+
+void ObserveSpawn(int client, bool tankSpawn) {
+	if (!g_bMapStarted || client <= 0 || client > MaxClients || g_Trace[client].pending != null)
+		return;
+	if (IsLiveTank(client)) {
 		BeginTankTracing(client);
-		BeginIdlerRusherTracing(client);
-		#if (DEBUG)
-			PrintToChatAll("%N (id: %i) 出现了.", client, client);
-		#endif
+		return;
 	}
+	// player_spawn 可能早于接管方的队伍更新，不撤销尚待确认的交接。
+	if (g_Trace[client].serial)
+		StopTracing(client);
+	if (tankSpawn)
+		QueueTankCheck(client);
 }
 
-void Event_PlayerDeath(Event event, const char[] name, bool dontBroadcast) {
-	if (!g_bEnabled || !g_bMapStarted) return;
-
-	int client = GetClientOfUserId(event.GetInt("userid"));
-
-	if (client > 0 && client <= MaxClients && IsClientInGame(client) && g_iRushTimes[client] != 0)
-		g_iRushTimes[client] = 0;
+// ReplaceTank 在引擎完成交接前触发。BOT 接管还会走两个方向相反的 replace 事件。
+public void L4D_OnReplaceTank(int tank, int newtank) {
+	if (tank == newtank)
+		return;
+	StopTracing(tank);
+	QueueTankCheck(newtank);
 }
 
-void BeginIdlerRusherTracing(int client) {
-	if (g_cRusherPunish.BoolValue) {
-		if (g_cRusherEnable.BoolValue && IsFinalMap() || !IsFinalMap())
-			CreateTimer(g_cRusherCheckInterv.FloatValue, Timer_CheckRusher, GetClientUserId(client), TIMER_REPEAT|TIMER_FLAG_NO_MAPCHANGE);
+void Event_Replace(Event event, const char[] name, bool dontBroadcast) {
+	int player = GetClientOfUserId(event.GetInt("player"));
+	int bot = GetClientOfUserId(event.GetInt("bot"));
+	bool toBot = StrEqual(name, "player_bot_replace");
+	int previous = toBot ? player : bot;
+	int next = toBot ? bot : player;
+	if (previous == next)
+		return;
+
+	// 反向接管后，迟到的旧通知和下一次交接可能同名。若只有交出方仍是活坦克，
+	// 等接收方真的成为坦克再撤销原追踪，不能仅凭两个仍有效的 UserID 判断。
+	if (IsLiveTank(previous) && g_Trace[previous].check != null && !IsLiveTank(next)) {
+		QueueTankCheck(next, previous);
+		return;
 	}
+	StopTracing(previous);
+	QueueTankCheck(next);
 }
 
-Action Timer_CheckRusher(Handle timer, int UserId) {
-	int tank = GetClientOfUserId(UserId);
+// 同一连接一帧内可能连续转交。只接受最后仍有效的请求，死亡、失控和轮末均能撤销。
+void QueueTankCheck(int client, int previous = 0) {
+	if (!g_bEnabled || !g_bMapStarted || client <= 0 || client > MaxClients || !IsClientConnected(client)
+		|| g_Trace[client].check != null || (!previous && g_Trace[client].pending != null))
+		return;
 
-	if (tank <= 0 || !g_bMapStarted || g_iPunish != 1)
-		return Plugin_Stop;
+	DataPack request = new DataPack();
+	request.WriteCell(GetClientSerial(client));
+	request.WriteCell(previous);
+	request.WriteCell(g_Trace[previous].generation);
+	g_Trace[client].pending = request;
+	RequestFrame(Frame_CheckTank, request);
+}
 
-	if (!g_bEnabled || GetEntProp(tank, Prop_Data, "m_iMaxHealth") == GetEntProp(tank, Prop_Data, "m_iHealth"))
-		return Plugin_Continue;
-
-	float pos[3], postank[3], distance;
-	int i = GetAheadSurvivor(); //获取最前方的幸存者.
-
-	if (i > 0) {
-		GetClientAbsOrigin(i, pos);
-		if (GetSurvivorCountAlive() >= g_cRusherMinPlayers.IntValue) {
-			GetClientAbsOrigin(tank, postank);
-			distance = GetVectorDistance(pos, postank, false);
-			if (distance > g_cRusherDist.FloatValue) {
-				if (g_iRushTimes[i] >= g_cRusherCheckTimes.IntValue) {
-					pos[0] -= 20.0;
-					SetEntProp(tank, Prop_Send, "m_bDucked", 1);
-					SetEntityFlags(tank, GetEntityFlags(tank) | FL_DUCKING);
-					TeleportEntity(tank, pos, NULL_VECTOR, NULL_VECTOR);
-					g_iRushTimes[i] = 0;
-					PrintToChatAll("\x04[提示]\x05惩罚启动\x03坦克%s\x05传送到跑图玩家\x03%s\x05身边.", GetPlayerName(tank), GetTrueName(i));
-					pos[0] += 20.0;
-				}
-				else 
-					g_iRushTimes[i]++;
-			}
-			else
-				g_iRushTimes[i] = 0;
-		}
-	}
-
-	return Plugin_Continue;
+void Frame_CheckTank(DataPack request) {
+	request.Reset();
+	int client = GetClientFromSerial(request.ReadCell());
+	int previous = request.ReadCell();
+	int generation = request.ReadCell();
+	bool current = client > 0 && g_Trace[client].pending == request;
+	delete request;
+	if (!current)
+		return;
+	g_Trace[client].pending = null;
+	if (!g_bMapStarted || !IsLiveTank(client))
+		return;
+	if (previous && generation == g_Trace[previous].generation)
+		StopTracing(previous);
+	BeginTankTracing(client);
 }
 
 void BeginTankTracing(int client) {
+	int serial = GetClientSerial(client);
+	bool enabled = CanTrace(client);
+	if (enabled && g_Trace[client].check != null && g_Trace[client].serial == serial)
+		return; // 同一次出生可收到 tank_spawn、player_spawn 和接管通知
+
+	StopTracing(client);
+	g_Trace[client].serial = serial;
+	if (!enabled)
+		return;
+
 	g_iStuckTimes[client] = 0;
 	g_bAngry[client] = false;
 	GetClientAbsOrigin(client, g_fPos[client]);
 
-	// wait until somebody make tank angry to begin check for stuck
-	CreateTimer(2.0, Timer_CheckAngry, GetClientUserId(client), TIMER_REPEAT|TIMER_FLAG_NO_MAPCHANGE);
-
-	if (g_fNonAngryTime != 0) {
-		// check if tank didnt't become angry within 30 sec
-		CreateTimer(g_fNonAngryTime, Timer_CheckAngryTimeout, GetClientUserId(client), TIMER_FLAG_NO_MAPCHANGE);
-	}
+	g_Trace[client].check = CreateTimer(2.0, Timer_CheckAngry, client, TIMER_REPEAT|TIMER_FLAG_NO_MAPCHANGE);
+	if (g_fNonAngryTime != 0.0)
+		g_Trace[client].timeout = CreateTimer(g_fNonAngryTime, Timer_CheckAngryTimeout, client, TIMER_FLAG_NO_MAPCHANGE);
+	UpdateRusherTimer(client);
+	#if (DEBUG)
+		PrintToChatAll("%N (id: %i) 出现了.", client, client);
+	#endif
 }
 
-Action Timer_CheckAngry(Handle timer, int UserId) {
-	int client = GetClientOfUserId(UserId);
-
-	if (client > 0 && IsClientInGame(client) && IsPlayerAlive(client) && g_bMapStarted) {
-		// became angry?
-		if (IsAngry(client) || g_bAngry[client]) {
-			#if (DEBUG)
-				PrintToChatAll("%N 发起了进攻.", client);
-			#endif
-
-			// check if he is not moving within X sec.
-			CreateTimer(g_cStuckInterval.FloatValue, Timer_CheckPos, GetClientUserId(client), TIMER_REPEAT|TIMER_FLAG_NO_MAPCHANGE);
-			return Plugin_Stop;
-		}
+void UpdateRusherTimer(int client) {
+	if (g_iPunish != 1 || !g_cRusherPunish.BoolValue || (!g_cRusherEnable.BoolValue && IsFinalMap())) {
+		delete g_Trace[client].rusher;
+		return;
 	}
-	else
+	if (g_Trace[client].rusher != null)
+		return;
+	for (int i = 1; i <= MaxClients; i++)
+		g_iRushTimes[client][i] = 0;
+	g_Trace[client].rusher = CreateTimer(g_cRusherCheckInterv.FloatValue, Timer_CheckRusher, client, TIMER_REPEAT|TIMER_FLAG_NO_MAPCHANGE);
+}
+
+Action Timer_CheckRusher(Handle timer, int tank) {
+	if (!CheckTrace(tank, timer))
 		return Plugin_Stop;
-	
+	if (g_iPunish != 1) {
+		g_Trace[tank].rusher = null;
+		return Plugin_Stop;
+	}
+	if (GetEntProp(tank, Prop_Data, "m_iMaxHealth") == GetEntProp(tank, Prop_Data, "m_iHealth"))
+		return Plugin_Continue;
+
+	int target = GetAheadSurvivor();
+	if (target <= 0 || GetSurvivorCountAlive() < g_cRusherMinPlayers.IntValue)
+		return Plugin_Continue;
+
+	float pos[3], postank[3];
+	GetClientAbsOrigin(target, pos);
+	GetClientAbsOrigin(tank, postank);
+	if (GetVectorDistance(pos, postank) <= g_cRusherDist.FloatValue)
+		g_iRushTimes[tank][target] = 0;
+	else if (g_iRushTimes[tank][target] < g_cRusherCheckTimes.IntValue)
+		g_iRushTimes[tank][target]++;
+	else {
+		pos[0] -= 20.0;
+		if (!TeleportTank(tank, timer, pos))
+			return Plugin_Stop;
+		g_iRushTimes[tank][target] = 0;
+		if (IsClientInGame(target))
+			PrintToChatAll("\x04[提示]\x05惩罚启动\x03坦克%s\x05传送到跑图玩家\x03%s\x05身边.", GetPlayerName(tank), GetTrueName(target));
+	}
 	return Plugin_Continue;
+}
+
+Action Timer_CheckAngry(Handle timer, int client) {
+	if (!CheckTrace(client, timer))
+		return Plugin_Stop;
+	if (!IsAngry(client) && !g_bAngry[client])
+		return Plugin_Continue;
+
+	#if (DEBUG)
+		PrintToChatAll("%N 发起了进攻.", client);
+	#endif
+	g_Trace[client].check = CreateTimer(g_cStuckInterval.FloatValue, Timer_CheckPos, client, TIMER_REPEAT|TIMER_FLAG_NO_MAPCHANGE);
+	return Plugin_Stop;
 }
 
 bool IsAngry(int tank) {
 	if (GetEntProp(tank, Prop_Send, "m_zombieState") != 0)
 		return true;
-	
+
 	if (GetEntProp(tank, Prop_Send, "m_hasVisibleThreats") != 0)
 		return true;
-		
+
 	return false;
 }
 
 bool IsIncappedNearBy(float vOrigin[3]) {
 	static float vOriginPlayer[3];
-	
+
 	for (int i = 1; i <= MaxClients; i++) {
 		if (IsClientInGame(i) && GetClientTeam(i) == 2 && !IsPlayerState(i) && IsPlayerAlive(i)) {
 			GetClientAbsOrigin(i, vOriginPlayer);
@@ -397,68 +534,63 @@ bool IsTankAttacking(int tank) {
 	return GetEntProp(tank, Prop_Send, "m_fireLayerSequence") > 0;
 }
 
-Action Timer_CheckPos(Handle timer, int UserId) {
-	int tank = GetClientOfUserId(UserId);
+Action Timer_CheckPos(Handle timer, int tank) {
+	if (!CheckTrace(tank, timer))
+		return Plugin_Stop;
 
-	if (tank > 0 && IsClientInGame(tank) && IsPlayerAlive(tank) && g_bMapStarted) {
-		static float pos[3];
-		GetClientAbsOrigin(tank, pos);
-		pos[2] += 20.0;
-		L4D_WarpToValidPositionIfStuck(tank);
-		pos[2] -= 20.0;
-		static float distance;
-		distance = GetVectorDistance(pos, g_fPos[tank], false);
-		if (distance < g_cNonStuckRadius.FloatValue && !IsIncappedNearBy(pos) && !IsTankAttacking(tank)) {
-			static bool bOnLadder;
-			bOnLadder = IsOnLadder(tank);
-			if (g_fMaxNonAngryDist != 0.0 && (GetDistanceToNearestClient(tank) > g_fMaxNonAngryDist || g_iStuckTimes[tank] > 2)) {
-				// object selectable by ConVar => teleport only when tank looks like completely stuck
-				TeleportToObject(tank);
-			}
-			else if (g_iStuckTimes[tank] > 1 || bOnLadder) {
-				#if (DEBUG)
-					int anim = GetEntProp(tank, Prop_Send, "m_nSequence");
-					PrintToChatAll("%N stucked => micro-teleport, dist: %f, anim: %i", tank, distance, anim);
-				#endif
-			}
-			g_iStuckTimes[tank]++;
+	float pos[3];
+	GetClientAbsOrigin(tank, pos);
+	L4D_WarpToValidPositionIfStuck(tank);
+	if (!CheckTrace(tank, timer))
+		return Plugin_Stop;
 
-			#if (DEBUG)
-				PrintToChatAll("%N stuck ++: %i", tank, g_iStuckTimes[tank]);
-			#endif
+	float distance = GetVectorDistance(pos, g_fPos[tank]);
+	if (distance < g_cNonStuckRadius.FloatValue && !IsIncappedNearBy(pos) && !IsTankAttacking(tank)) {
+		if (g_fMaxNonAngryDist != 0.0 && (GetDistanceToNearestClient(tank) > g_fMaxNonAngryDist || g_iStuckTimes[tank] > 2)) {
+			TeleportToObject(tank, timer);
+			if (!CheckTrace(tank, timer))
+				return Plugin_Stop;
 		}
-		else {
-			g_iStuckTimes[tank] = 0;
-		}
-		g_fPos[tank] = pos;
+		g_iStuckTimes[tank]++;
+		#if (DEBUG)
+			PrintToChatAll("%N stuck ++: %i, dist: %f, ladder: %i", tank, g_iStuckTimes[tank], distance, GetEntityMoveType(tank) == MOVETYPE_LADDER);
+		#endif
 	}
 	else
-		return Plugin_Stop;
-	
+		g_iStuckTimes[tank] = 0;
+	g_fPos[tank] = pos;
 	return Plugin_Continue;
 }
 
-Action Timer_CheckAngryTimeout(Handle timer, int UserId) {
-	int client = GetClientOfUserId(UserId);
-
-	if (client > 0 && IsClientInGame(client) && IsPlayerAlive(client)) {
-		if (GetEntProp(client, Prop_Send, "m_zombieState") == 0) {
-			TeleportToObject(client);
-		}
-		// force angry flag to allow timer to begin check for position even if tank became angry but still not moving
-		SetEntProp(client, Prop_Send, "m_zombieState", 1);
-		g_bAngry[client] = true; // just in case
-
-		#if (DEBUG)
-			PrintToChatAll("%N 进攻超时.", client);
-		#endif
+Action Timer_CheckAngryTimeout(Handle timer, int client) {
+	if (!CheckTrace(client, timer))
+		return Plugin_Stop;
+	if (GetEntProp(client, Prop_Send, "m_zombieState") == 0) {
+		TeleportToObject(client, timer);
+		if (!CheckTrace(client, timer))
+			return Plugin_Stop;
 	}
-
-	return Plugin_Handled;
+	g_Trace[client].timeout = null;
+	SetEntProp(client, Prop_Send, "m_zombieState", 1);
+	g_bAngry[client] = true;
+	#if (DEBUG)
+		PrintToChatAll("%N 进攻超时.", client);
+	#endif
+	return Plugin_Stop;
 }
 
-void TeleportToObject(int client) {
-	if (!g_bEnabled || !g_bMapStarted)
+// 找落点、解卡或传送均可能触发其他插件。执行前和返回后都要确认仍是本次追踪。
+bool TeleportTank(int client, Handle timer, const float pos[3]) {
+	if (!CheckTrace(client, timer))
+		return false;
+	SetEntProp(client, Prop_Send, "m_bDucked", 1);
+	SetEntityFlags(client, GetEntityFlags(client) | FL_DUCKING);
+	TeleportEntity(client, pos, NULL_VECTOR, NULL_VECTOR);
+	return CheckTrace(client, timer);
+}
+
+void TeleportToObject(int client, Handle timer) {
+	if (!CheckTrace(client, timer))
 		return;
 
 	int target;
@@ -483,14 +615,10 @@ void TeleportToObject(int client) {
 		}
 	}
 
-	if (target > 0 && IsPlayerAlive(client) && GetClientTeam(client) == 3 && GetEntProp(client, Prop_Send, "m_zombieClass") == 8) {
-		if (FindValidLocations(target, pos)) {
-			SetEntProp(client, Prop_Send, "m_bDucked", 1);
-			SetEntityFlags(client, GetEntityFlags(client) | FL_DUCKING);
-			TeleportEntity(client, pos, NULL_VECTOR, NULL_VECTOR);
-			PrintToChatAll("\x04[提示]\x05防卡启动\x03坦克%s\x05%s传送到%s%s\x03%s\x05附近.", 
-			GetPlayerName(client), target != GetAheadSurvivor() ? "随机" : "", target == GetAheadSurvivor() ? "前方" : "", g_cDestObject.IntValue >= 2 ? "玩家" : "", GetTrueName(target));
-		}
+	if (target > 0 && FindValidLocations(target, pos) && TeleportTank(client, timer, pos) && IsClientInGame(target)) {
+		int ahead = GetAheadSurvivor();
+		PrintToChatAll("\x04[提示]\x05防卡启动\x03坦克%s\x05%s传送到%s%s\x03%s\x05附近.",
+			GetPlayerName(client), target != ahead ? "随机" : "", target == ahead ? "前方" : "", g_cDestObject.IntValue >= 2 ? "玩家" : "", GetTrueName(target));
 	}
 }
 
@@ -682,7 +810,7 @@ bool GetAllCompareDist(float vPos[3]) {
 float GetDistanceToNearestClient(int client) {
 	float tpos[3], spos[3], dist, mindist;
 	GetClientAbsOrigin(client, tpos);
-	
+
 	for (int i = 1; i <= MaxClients; i++) {
 		if (IsClientInGame(i) && GetClientTeam(i) == 2 && IsPlayerAlive(i)) {
 			GetClientAbsOrigin(i, spos);
@@ -744,7 +872,7 @@ int GetNearestTank(int client) {
 	GetClientAbsOrigin(client, tpos);
 
 	for (int i = 1; i <= MaxClients; i++) {
-		if (i != client && IsClientInGame(i) && GetEntProp(i, Prop_Send, "m_zombieClass") == 8 && IsPlayerAlive(i)) {
+		if (i != client && IsLiveTank(i)) {
 			GetClientAbsOrigin(i, spos);
 			dist = GetVectorDistance(tpos, spos, false);
 			if (dist < mindist || mindist == 0.0) {
@@ -765,10 +893,6 @@ int GetSurvivorCountAlive() {
 	}
 
 	return count;
-}
-
-bool IsOnLadder(int entity) {
-	return GetEntityMoveType(entity) == MOVETYPE_LADDER;
 }
 
 bool IsPlayerState(int client) {
